@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart2,
@@ -143,6 +143,12 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [mobileWatchlistOpen, setMobileWatchlistOpen] = useState(false);
 
+  const chartCacheRef = useRef<
+    Map<string, { data: MarketChartPayload; cachedAt: number }>
+  >(new Map());
+  const activeRequestKeyRef = useRef<string>('');
+  const lastSilentRefreshRef = useRef<number>(0);
+
   useEffect(() => {
     try {
       localStorage.setItem('ledgerline_watchlist_v1', JSON.stringify(watchlist));
@@ -181,31 +187,63 @@ export default function App() {
 
   const fetchActiveChart = useCallback(
     async (silent = false) => {
+      const targetSymbol = activeSymbol;
+      const targetInterval = interval;
+      const cacheKey = `${targetSymbol.toUpperCase()}:${targetInterval}`;
+      activeRequestKeyRef.current = cacheKey;
+
+      const cached = chartCacheRef.current.get(cacheKey);
+      if (cached && !silent) {
+        setChartData(cached.data);
+        setHasMoreHistory(Boolean(cached.data.hasMoreHistory));
+        setOlderCandlesBatch(null);
+        setChartError(null);
+        setChartLoading(false);
+        // If switched back within 4s, render cached state without blocking
+        if (Date.now() - cached.cachedAt < 4000) {
+          return;
+        }
+        silent = true;
+      }
+
       if (!silent) setChartLoading(true);
       try {
         const res = await fetch(
-          `/api/market/chart?symbol=${encodeURIComponent(activeSymbol)}&interval=${encodeURIComponent(
-            interval
+          `/api/market/chart?symbol=${encodeURIComponent(targetSymbol)}&interval=${encodeURIComponent(
+            targetInterval
           )}`
         );
         const data = (await res.json()) as MarketChartPayload & { error?: string };
         if (!res.ok || data.error) {
           throw new Error(data.error || 'Failed to load market chart');
         }
+        chartCacheRef.current.set(cacheKey, { data, cachedAt: Date.now() });
+        // Prevent stale network responses from overwriting newer switches
+        if (activeRequestKeyRef.current !== cacheKey) return;
+
         setChartData(data);
         setHasMoreHistory(Boolean(data.hasMoreHistory));
         setOlderCandlesBatch(null);
         setChartError(null);
       } catch (err) {
-        if (!silent) {
+        if (!silent && activeRequestKeyRef.current === cacheKey) {
           setChartError(err instanceof Error ? err.message : 'Unable to fetch market data');
         }
       } finally {
-        if (!silent) setChartLoading(false);
+        if (!silent && activeRequestKeyRef.current === cacheKey) {
+          setChartLoading(false);
+        }
       }
     },
     [activeSymbol, interval]
   );
+
+  const handleRequestSilentRefresh = useCallback(() => {
+    const nowMs = Date.now();
+    if (nowMs - lastSilentRefreshRef.current < 8000) return;
+    lastSilentRefreshRef.current = nowMs;
+    fetchActiveChart(true);
+  }, [fetchActiveChart]);
 
   const handleLoadMoreHistory = useCallback(
     async (beforeTimeSec: number) => {
@@ -271,6 +309,40 @@ export default function App() {
     setOlderCandlesBatch(null);
     fetchActiveChart(false);
   }, [fetchActiveChart]);
+
+  // Quietly prefetch companion intraday timeframes for the active symbol so TF switching is 0ms
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      const nearby: ChartInterval[] = ['1m', '5m', '15m', '1h'].filter(
+        (tf): tf is ChartInterval => tf !== interval
+      );
+      for (const tf of nearby) {
+        if (controller.signal.aborted) return;
+        const key = `${activeSymbol.toUpperCase()}:${tf}`;
+        const existing = chartCacheRef.current.get(key);
+        if (existing && Date.now() - existing.cachedAt < 20_000) continue;
+        try {
+          const res = await fetch(
+            `/api/market/chart?symbol=${encodeURIComponent(activeSymbol)}&interval=${encodeURIComponent(tf)}`,
+            { signal: controller.signal }
+          );
+          if (!res.ok) continue;
+          const data = (await res.json()) as MarketChartPayload & { error?: string };
+          if (!data.error && Array.isArray(data.candles) && data.candles.length > 0) {
+            chartCacheRef.current.set(key, { data, cachedAt: Date.now() });
+          }
+        } catch {
+          // Ignore aborts/errors during background prefetch
+        }
+      }
+    }, 350);
+
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [activeSymbol, interval]);
 
   useEffect(() => {
     fetchWatchlistQuotes();
@@ -683,6 +755,7 @@ export default function App() {
                   liveStreaming={liveStreaming}
                   loading={chartLoading}
                   onAddPriceLevel={handleAddPriceLevel}
+                  onRequestSilentRefresh={handleRequestSilentRefresh}
                 />
               )}
             </div>

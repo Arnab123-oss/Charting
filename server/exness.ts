@@ -13,11 +13,13 @@ export interface OhlcvCandle {
 }
 
 const CACHE_DIR = '/tmp/ledgerline_exness_cache';
-const TODAY_MEMORY_TTL_MS = 45_000;
+const TODAY_MEMORY_TTL_MS = 120_000;
+const INITIAL_CHART_MAX_BARS = 1500;
 
 const monthMemoryCache = new Map<string, OhlcvCandle[]>();
 const todayCache = new Map<string, { expiresAt: number; candles: OhlcvCandle[] }>();
 const inflightMap = new Map<string, Promise<OhlcvCandle[]>>();
+const todayRefreshMap = new Map<string, Promise<void>>();
 
 function ensureCacheDir() {
   if (!fs.existsSync(CACHE_DIR)) {
@@ -204,6 +206,68 @@ async function parseExnessZipTo1mCandles(buf: Buffer): Promise<OhlcvCandle[]> {
   return Array.from(candles1m.values()).sort((a, b) => a.time - b.time);
 }
 
+async function downloadExnessDaily1m(
+  symbol: string,
+  year: number,
+  month: number,
+  day: number,
+  isToday: boolean,
+  key: string
+): Promise<OhlcvCandle[]> {
+  const mm = pad2(month);
+  const dd = pad2(day);
+  const url = `https://ticks.ex2archive.com/ticks/${encodeURIComponent(
+    symbol
+  )}/${year}/${mm}/${dd}/Exness_${encodeURIComponent(symbol)}_${year}_${mm}_${dd}.zip`;
+
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Ledgerline/1.0' },
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (res.status === 404) {
+    if (!isToday) {
+      ensureCacheDir();
+      fs.writeFileSync(path.join(CACHE_DIR, `${key}.json`), '[]');
+      monthMemoryCache.set(key, []);
+    }
+    return [];
+  }
+  if (!res.ok) return [];
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  const candles = await parseExnessZipTo1mCandles(buf);
+
+  if (isToday) {
+    todayCache.set(key, { expiresAt: Date.now() + TODAY_MEMORY_TTL_MS, candles });
+  } else {
+    ensureCacheDir();
+    fs.writeFileSync(path.join(CACHE_DIR, `${key}.json`), JSON.stringify(candles));
+    monthMemoryCache.set(key, candles);
+  }
+  return candles;
+}
+
+function triggerTodayBackgroundRefresh(
+  symbol: string,
+  year: number,
+  month: number,
+  day: number,
+  key: string
+) {
+  if (todayRefreshMap.has(key)) return;
+  const task = (async () => {
+    try {
+      await downloadExnessDaily1m(symbol, year, month, day, true, key);
+    } catch {
+      // Keep stale cache on transient network error
+    } finally {
+      todayRefreshMap.delete(key);
+    }
+  })();
+  todayRefreshMap.set(key, task);
+}
+
 async function fetchExnessDaily1m(
   symbol: string,
   year: number,
@@ -217,7 +281,11 @@ async function fetchExnessDaily1m(
   const key = `${symbol}_${year}_${pad2(month)}_${pad2(day)}`;
   if (isToday) {
     const mem = todayCache.get(key);
-    if (mem && mem.expiresAt > Date.now()) {
+    if (mem) {
+      // Stale-while-revalidate: never block timeframe switching waiting for today's ZIP refresh
+      if (mem.expiresAt <= Date.now()) {
+        triggerTodayBackgroundRefresh(symbol, year, month, day, key);
+      }
       return mem.candles;
     }
   } else {
@@ -241,38 +309,7 @@ async function fetchExnessDaily1m(
 
   const task = (async () => {
     try {
-      const mm = pad2(month);
-      const dd = pad2(day);
-      const url = `https://ticks.ex2archive.com/ticks/${encodeURIComponent(
-        symbol
-      )}/${year}/${mm}/${dd}/Exness_${encodeURIComponent(symbol)}_${year}_${mm}_${dd}.zip`;
-
-      const res = await fetch(url, {
-        headers: { 'User-Agent': 'Ledgerline/1.0' },
-        signal: AbortSignal.timeout(15000),
-      });
-
-      if (res.status === 404) {
-        if (!isToday) {
-          ensureCacheDir();
-          fs.writeFileSync(path.join(CACHE_DIR, `${key}.json`), '[]');
-          monthMemoryCache.set(key, []);
-        }
-        return [];
-      }
-      if (!res.ok) return [];
-
-      const buf = Buffer.from(await res.arrayBuffer());
-      const candles = await parseExnessZipTo1mCandles(buf);
-
-      if (isToday) {
-        todayCache.set(key, { expiresAt: Date.now() + TODAY_MEMORY_TTL_MS, candles });
-      } else {
-        ensureCacheDir();
-        fs.writeFileSync(path.join(CACHE_DIR, `${key}.json`), JSON.stringify(candles));
-        monthMemoryCache.set(key, candles);
-      }
-      return candles;
+      return await downloadExnessDaily1m(symbol, year, month, day, isToday, key);
     } catch {
       return [];
     } finally {
@@ -364,11 +401,14 @@ function stepMonthBack(year: number, month: number): { year: number; month: numb
   return { year, month: month - 1 };
 }
 
-export async function getExnessInitialChart(
-  exnessSymbol: string,
-  intervalKey: string
-): Promise<{
-  candles: OhlcvCandle[];
+function isMonthCachedLocally(symbol: string, year: number, month: number): boolean {
+  const key = `${symbol}_${year}_${pad2(month)}`;
+  if (monthMemoryCache.has(key)) return true;
+  return fs.existsSync(path.join(CACHE_DIR, `${key}.json`));
+}
+
+export async function getExnessInitial1m(exnessSymbol: string, intervalKey: string): Promise<{
+  candles1m: OhlcvCandle[];
   previousClose: number;
   high24h: number;
   low24h: number;
@@ -379,29 +419,75 @@ export async function getExnessInitialChart(
   const curM = now.getUTCMonth() + 1;
   const prev = stepMonthBack(curY, curM);
 
-  const [prevCandles, curCandles] = await Promise.all([
-    getExnessMonth1m(exnessSymbol, prev.year, prev.month),
-    getExnessMonth1m(exnessSymbol, curY, curM),
-  ]);
+  const curCandles = await getExnessMonth1m(exnessSymbol, curY, curM);
+  const needsPrevForTimeframe =
+    intervalKey === '1h' ||
+    intervalKey === '4h' ||
+    intervalKey === '1D' ||
+    intervalKey === '1W' ||
+    curCandles.length < 1800;
+
+  let prevCandles: OhlcvCandle[] = [];
+  if (needsPrevForTimeframe || isMonthCachedLocally(exnessSymbol, prev.year, prev.month)) {
+    prevCandles = await getExnessMonth1m(exnessSymbol, prev.year, prev.month);
+  } else {
+    // Warm previous month silently in background for instant left-scroll pagination
+    void getExnessMonth1m(exnessSymbol, prev.year, prev.month);
+  }
 
   const dedup = new Map<number, OhlcvCandle>();
   for (const c of prevCandles) dedup.set(c.time, c);
   for (const c of curCandles) dedup.set(c.time, c);
   const all1m = Array.from(dedup.values()).sort((a, b) => a.time - b.time);
 
-  const daily = aggregateExnessCandles(all1m, '1D');
+  // Only aggregate recent ~2500 days/bars needed for initial chart + 2D summary
+  const dailyWindow1m = all1m.length > 4500 ? all1m.slice(-4500) : all1m;
+  const daily = aggregateExnessCandles(intervalKey === '1D' || intervalKey === '1W' ? all1m : dailyWindow1m, '1D');
   const todayDaily = daily[daily.length - 1];
   const yesterdayDaily = daily[daily.length - 2];
 
-  const candles = aggregateExnessCandles(all1m, intervalKey);
-  const lastPrice = candles[candles.length - 1]?.close ?? 0;
+  const lastPrice = all1m[all1m.length - 1]?.close ?? 0;
+
+  // Keep enough 1m source bars to cleanly produce up to INITIAL_CHART_MAX_BARS in target interval
+  const stepMin = Math.max(1, Math.floor(getBucketSeconds(intervalKey) / 60));
+  const max1mNeeded =
+    intervalKey === '1D' || intervalKey === '1W' || intervalKey === '4h'
+      ? all1m.length
+      : Math.min(all1m.length, INITIAL_CHART_MAX_BARS * stepMin + stepMin);
+
+  const trimmed1m = all1m.length > max1mNeeded ? all1m.slice(-max1mNeeded) : all1m;
 
   return {
-    candles,
+    candles1m: trimmed1m,
     previousClose: yesterdayDaily?.close ?? todayDaily?.open ?? lastPrice,
     high24h: todayDaily?.high ?? lastPrice,
     low24h: todayDaily?.low ?? lastPrice,
     volume24h: todayDaily?.volume ?? 0,
+  };
+}
+
+export async function getExnessInitialChart(
+  exnessSymbol: string,
+  intervalKey: string
+): Promise<{
+  candles: OhlcvCandle[];
+  previousClose: number;
+  high24h: number;
+  low24h: number;
+  volume24h: number;
+}> {
+  const base = await getExnessInitial1m(exnessSymbol, intervalKey);
+  const aggregated = aggregateExnessCandles(base.candles1m, intervalKey);
+  const candles =
+    aggregated.length > INITIAL_CHART_MAX_BARS
+      ? aggregated.slice(-INITIAL_CHART_MAX_BARS)
+      : aggregated;
+  return {
+    candles,
+    previousClose: base.previousClose,
+    high24h: base.high24h,
+    low24h: base.low24h,
+    volume24h: base.volume24h,
   };
 }
 
@@ -545,9 +631,17 @@ export function warmExnessCacheInBackground(symbols: string[]) {
     const curY = now.getUTCFullYear();
     const curM = now.getUTCMonth() + 1;
     const prev = stepMonthBack(curY, curM);
+    // Warm current month sequentially so we never saturate bandwidth during initial chart switches
     for (const sym of symbols) {
       try {
         await getExnessMonth1m(sym, curY, curM);
+      } catch {
+        // Ignore background warmup failures
+      }
+    }
+    // Then gently warm previous month for faster 1h/4h/1D/left-scroll
+    for (const sym of symbols) {
+      try {
         await getExnessMonth1m(sym, prev.year, prev.month);
       } catch {
         // Ignore background warmup failures

@@ -3,10 +3,11 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  aggregateExnessCandles,
   fetchSwissquoteSpot,
   getCachedExnessQuoteSummary,
   getExnessHistoryBefore,
-  getExnessInitialChart,
+  getExnessInitial1m,
   warmExnessCacheInBackground,
 } from './server/exness.ts';
 
@@ -524,6 +525,387 @@ async function fetchYahooLiveTick(
   }
 }
 
+const LIVE_CACHE_DIR = '/tmp/ledgerline_exness_cache';
+const SWISSQUOTE_PAIRS_BY_EXNESS: Record<string, string> = {
+  XAUUSD: 'XAU/USD',
+  XAGUSD: 'XAG/USD',
+  EURUSD: 'EUR/USD',
+  GBPUSD: 'GBP/USD',
+  USDJPY: 'USD/JPY',
+};
+
+const spotSnapshotCache = new Map<
+  string,
+  { price: number; bid: number; ask: number; fetchedAt: number }
+>();
+const spotInflight = new Map<
+  string,
+  Promise<{ price: number; bid: number; ask: number } | null>
+>();
+const live1mBarsByExness = new Map<string, Map<number, OhlcvCandle>>();
+const live1mLastFlush = new Map<string, number>();
+
+function ensureLiveCacheDir() {
+  if (!fs.existsSync(LIVE_CACHE_DIR)) {
+    fs.mkdirSync(LIVE_CACHE_DIR, { recursive: true });
+  }
+}
+
+function getLive1mMap(exnessSymbol: string): Map<number, OhlcvCandle> {
+  let map = live1mBarsByExness.get(exnessSymbol);
+  if (!map) {
+    map = new Map<number, OhlcvCandle>();
+    try {
+      const diskPath = path.join(LIVE_CACHE_DIR, `${exnessSymbol}_live1m.json`);
+      if (fs.existsSync(diskPath)) {
+        const parsed = JSON.parse(fs.readFileSync(diskPath, 'utf8')) as OhlcvCandle[];
+        const cutoff = Math.floor(Date.now() / 1000) - 6 * 3600;
+        for (const c of parsed) {
+          if (c && typeof c.time === 'number' && c.time >= cutoff) {
+            map.set(c.time, c);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt disk cache
+    }
+    live1mBarsByExness.set(exnessSymbol, map);
+  }
+  return map;
+}
+
+function recordLiveSpotTick(exnessSymbol: string, price: number, nowSec: number) {
+  if (!Number.isFinite(price) || price <= 0) return;
+  const map = getLive1mMap(exnessSymbol);
+  const minuteBucket = Math.floor(nowSec / 60) * 60;
+  const existing = map.get(minuteBucket);
+  if (!existing) {
+    map.set(minuteBucket, {
+      time: minuteBucket,
+      open: price,
+      high: price,
+      low: price,
+      close: price,
+      volume: 1,
+    });
+    const cutoff = minuteBucket - 6 * 3600;
+    for (const t of map.keys()) {
+      if (t < cutoff) map.delete(t);
+    }
+  } else {
+    if (price > existing.high) existing.high = price;
+    if (price < existing.low) existing.low = price;
+    existing.close = price;
+    existing.volume += 1;
+  }
+
+  const lastFlush = live1mLastFlush.get(exnessSymbol) ?? 0;
+  if (Date.now() - lastFlush > 15_000) {
+    live1mLastFlush.set(exnessSymbol, Date.now());
+    try {
+      ensureLiveCacheDir();
+      const arr = Array.from(map.values()).sort((a, b) => a.time - b.time);
+      fs.writeFileSync(
+        path.join(LIVE_CACHE_DIR, `${exnessSymbol}_live1m.json`),
+        JSON.stringify(arr)
+      );
+    } catch {
+      // Ignore disk write failure
+    }
+  }
+}
+
+async function getSwissquoteSpotCached(
+  pair: string,
+  exnessSymbol?: string
+): Promise<{ price: number; bid: number; ask: number } | null> {
+  const cached = spotSnapshotCache.get(pair);
+  if (cached && Date.now() - cached.fetchedAt < 1200) {
+    return { price: cached.price, bid: cached.bid, ask: cached.ask };
+  }
+
+  const inflight = spotInflight.get(pair);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    try {
+      const sq = await fetchSwissquoteSpot(pair);
+      if (sq) {
+        spotSnapshotCache.set(pair, { ...sq, fetchedAt: Date.now() });
+        const sym =
+          exnessSymbol ??
+          Object.entries(SWISSQUOTE_PAIRS_BY_EXNESS).find(([, p]) => p === pair)?.[0];
+        if (sym) {
+          recordLiveSpotTick(sym, sq.price, Math.floor(Date.now() / 1000));
+        }
+      }
+      return sq;
+    } finally {
+      spotInflight.delete(pair);
+    }
+  })();
+
+  spotInflight.set(pair, task);
+  return task;
+}
+
+const bridge1mCache = new Map<string, { expiresAt: number; candles: OhlcvCandle[] }>();
+
+async function fetchYahoo1mCached(
+  yahooSymbol: string,
+  startSec: number,
+  endSec: number
+): Promise<OhlcvCandle[]> {
+  const key = `y_${yahooSymbol}`;
+  const cached = bridge1mCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.candles;
+  }
+  const candles = await fetchYahoo1mWindow(yahooSymbol, startSec, endSec);
+  bridge1mCache.set(key, { expiresAt: Date.now() + 15_000, candles });
+  return candles;
+}
+
+async function fetchKrakenPaxg1mCached(): Promise<OhlcvCandle[]> {
+  const key = 'k_PAXGUSD';
+  const cached = bridge1mCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.candles;
+  }
+  try {
+    const res = await fetch('https://api.kraken.com/0/public/OHLC?pair=PAXGUSD&interval=1', {
+      headers: { 'User-Agent': 'Ledgerline/1.0' },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return cached?.candles ?? [];
+    const json = (await res.json()) as {
+      error?: string[];
+      result?: Record<string, Array<[number, string, string, string, string, string, string, number]>>;
+    };
+    if (json.error && json.error.length > 0) return cached?.candles ?? [];
+    const keyName = Object.keys(json.result ?? {}).find((k) => k !== 'last');
+    const rows = keyName ? json.result?.[keyName] ?? [] : [];
+    const candles: OhlcvCandle[] = rows
+      .map((r) => ({
+        time: Math.floor(Number(r[0]) / 60) * 60,
+        open: Number(r[1]),
+        high: Number(r[2]),
+        low: Number(r[3]),
+        close: Number(r[4]),
+        volume: Number(r[6]) || 1,
+      }))
+      .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close));
+    bridge1mCache.set(key, { expiresAt: Date.now() + 12_000, candles });
+    return candles;
+  } catch {
+    return cached?.candles ?? [];
+  }
+}
+
+async function buildSeamlessExnessCandles(
+  resolved: AliasEntry,
+  intervalKey: string,
+  sqSpot: { price: number; bid: number; ask: number } | null
+): Promise<{
+  candles: OhlcvCandle[];
+  previousClose: number;
+  high24h: number;
+  low24h: number;
+  volume24h: number;
+}> {
+  const exSym = resolved.exnessSymbol!;
+  const base = await getExnessInitial1m(exSym, intervalKey);
+  const ex1m = base.candles1m;
+  if (ex1m.length === 0) {
+    return {
+      candles: [],
+      previousClose: base.previousClose,
+      high24h: base.high24h,
+      low24h: base.low24h,
+      volume24h: base.volume24h,
+    };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMin = Math.floor(nowSec / 60) * 60;
+  const lastEx = ex1m[ex1m.length - 1];
+  const mergedMap = new Map<number, OhlcvCandle>();
+  for (const c of ex1m) mergedMap.set(c.time, { ...c });
+
+  // Only bridge intraday live archive lag (<= 4 hours), never weekend market close gaps
+  const gapSec = nowMin - lastEx.time;
+  if (gapSec > 60 && gapSec <= 4 * 3600) {
+    const liveMap = getLive1mMap(exSym);
+    const liveBars = Array.from(liveMap.values())
+      .filter((c) => c.time > lastEx.time && c.time <= nowMin)
+      .sort((a, b) => a.time - b.time);
+
+    const earliestLiveTime = liveBars[0]?.time ?? nowMin + 60;
+    const needExternalBridgeEnd = Math.min(nowMin, earliestLiveTime - 60);
+
+    if (needExternalBridgeEnd > lastEx.time) {
+      const [yahoo1m, paxg1m] = await Promise.all([
+        fetchYahoo1mCached(resolved.yahooSymbol, lastEx.time - 300, nowSec + 60),
+        exSym === 'XAUUSD' ? fetchKrakenPaxg1mCached() : Promise.resolve([] as OhlcvCandle[]),
+      ]);
+
+      // Apply basis-aligned Yahoo 1m bars for gap
+      const yahooInGap = yahoo1m.filter(
+        (c) => c.time > lastEx.time && c.time <= needExternalBridgeEnd
+      );
+      if (yahooInGap.length > 0) {
+        const isSpotYahoo = resolved.assetClass === 'forex' || exSym === 'USOIL';
+        let startBasis = 0;
+        let endBasis = 0;
+        const firstY = yahooInGap[0];
+        const lastY = yahooInGap[yahooInGap.length - 1];
+
+        if (!isSpotYahoo) {
+          const refAtEx =
+            yahoo1m.find((c) => c.time === lastEx.time) ??
+            yahoo1m.filter((c) => c.time <= lastEx.time).pop() ??
+            firstY;
+          startBasis = lastEx.close - refAtEx.close;
+          if (sqSpot && Math.abs(nowMin - lastY.time) <= 180) {
+            endBasis = sqSpot.price - lastY.close;
+          } else {
+            endBasis = startBasis;
+          }
+        }
+
+        const span = Math.max(1, lastY.time - firstY.time);
+        for (const yc of yahooInGap) {
+          const frac = (yc.time - firstY.time) / span;
+          const basis = startBasis + (endBasis - startBasis) * frac;
+          mergedMap.set(yc.time, {
+            time: yc.time,
+            open: yc.open + basis,
+            high: yc.high + basis,
+            low: yc.low + basis,
+            close: yc.close + basis,
+            volume: yc.volume || 1,
+          });
+        }
+      }
+
+      // Fill remaining trailing minutes up to liveMap / nowMin for Gold using PAXG 1m if Yahoo Futures lags ~10m
+      if (exSym === 'XAUUSD' && paxg1m.length > 0) {
+        const latestBeforePaxg = Array.from(mergedMap.values()).sort((a, b) => a.time - b.time).pop() ?? lastEx;
+        if (latestBeforePaxg.time < needExternalBridgeEnd) {
+          const paxgGap = paxg1m.filter(
+            (c) => c.time > latestBeforePaxg.time && c.time <= needExternalBridgeEnd
+          );
+          if (paxgGap.length > 0) {
+            const paxgRef =
+              paxg1m.find((c) => c.time === latestBeforePaxg.time) ??
+              paxg1m.filter((c) => c.time <= latestBeforePaxg.time).pop() ??
+              paxgGap[0];
+            const firstP = paxgGap[0];
+            const lastP = paxgGap[paxgGap.length - 1];
+            const startBasis = latestBeforePaxg.close - paxgRef.close;
+            const endBasis = sqSpot ? sqSpot.price - lastP.close : startBasis;
+            const span = Math.max(1, lastP.time - firstP.time);
+            for (const pc of paxgGap) {
+              const frac = (pc.time - firstP.time) / span;
+              const basis = startBasis + (endBasis - startBasis) * frac;
+              mergedMap.set(pc.time, {
+                time: pc.time,
+                open: pc.open + basis,
+                high: pc.high + basis,
+                low: pc.low + basis,
+                close: pc.close + basis,
+                volume: Math.max(1, Math.round(pc.volume * 10)),
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Apply genuine real-time recorded Swissquote Spot 1m bars on top
+    for (const lb of liveBars) {
+      mergedMap.set(lb.time, { ...lb });
+    }
+
+    // Ensure current minute exists with live Swissquote spot quote and zero minute gaps
+    if (sqSpot) {
+      // Fill any unrecorded 1-minute holes between Exness tail / bridge / live Spot up to nowMin
+      if (nowMin - lastEx.time <= 4 * 3600) {
+        let rollingClose = lastEx.close;
+        for (let t = lastEx.time + 60; t < nowMin; t += 60) {
+          const existingBar = mergedMap.get(t);
+          if (existingBar) {
+            rollingClose = existingBar.close;
+          } else if (nowMin - t <= 5400) {
+            mergedMap.set(t, {
+              time: t,
+              open: rollingClose,
+              high: rollingClose,
+              low: rollingClose,
+              close: rollingClose,
+              volume: 0,
+            });
+          }
+        }
+      }
+
+      const curMinBar = mergedMap.get(nowMin);
+      const prevBar = mergedMap.get(nowMin - 60);
+      const prevSortedClose =
+        prevBar?.close ??
+        Array.from(mergedMap.values())
+          .filter((c) => c.time < nowMin)
+          .sort((a, b) => a.time - b.time)
+          .pop()?.close ??
+        sqSpot.price;
+      const prevClose = prevSortedClose;
+
+      if (!curMinBar) {
+        mergedMap.set(nowMin, {
+          time: nowMin,
+          open: prevClose,
+          high: Math.max(prevClose, sqSpot.price),
+          low: Math.min(prevClose, sqSpot.price),
+          close: sqSpot.price,
+          volume: 1,
+        });
+      } else {
+        curMinBar.close = sqSpot.price;
+        curMinBar.high = Math.max(curMinBar.high, sqSpot.price);
+        curMinBar.low = Math.min(curMinBar.low, sqSpot.price);
+      }
+    }
+  } else if (sqSpot && gapSec <= 60) {
+    const cur = mergedMap.get(nowMin);
+    if (cur) {
+      cur.close = sqSpot.price;
+      cur.high = Math.max(cur.high, sqSpot.price);
+      cur.low = Math.min(cur.low, sqSpot.price);
+    } else {
+      mergedMap.set(nowMin, {
+        time: nowMin,
+        open: lastEx.close,
+        high: Math.max(lastEx.close, sqSpot.price),
+        low: Math.min(lastEx.close, sqSpot.price),
+        close: sqSpot.price,
+        volume: 1,
+      });
+    }
+  }
+
+  const merged1m = Array.from(mergedMap.values()).sort((a, b) => a.time - b.time);
+  const aggregated = aggregateExnessCandles(merged1m, intervalKey);
+  const candles = aggregated.length > 1500 ? aggregated.slice(-1500) : aggregated;
+
+  return {
+    candles,
+    previousClose: base.previousClose,
+    high24h: base.high24h,
+    low24h: base.low24h,
+    volume24h: base.volume24h,
+  };
+}
+
 async function fetchLiveTickData(resolved: AliasEntry): Promise<{
   price: number;
   bid?: number;
@@ -533,7 +915,7 @@ async function fetchLiveTickData(resolved: AliasEntry): Promise<{
   source: string;
 } | null> {
   if (resolved.swissquotePair) {
-    const sq = await fetchSwissquoteSpot(resolved.swissquotePair);
+    const sq = await getSwissquoteSpotCached(resolved.swissquotePair, resolved.exnessSymbol);
     if (sq) {
       return {
         price: sq.price,
@@ -701,7 +1083,7 @@ async function fetchYahoo1mWindow(
     const lows = quote.low ?? [];
     const closes = quote.close ?? [];
     const volumes = quote.volume ?? [];
-    const out: OhlcvCandle[] = [];
+    const bucketMap = new Map<number, OhlcvCandle>();
     for (let i = 0; i < timestamps.length; i++) {
       const t = timestamps[i];
       const o = opens[i];
@@ -720,17 +1102,27 @@ async function fetchYahoo1mWindow(
         Number.isFinite(l) &&
         Number.isFinite(c)
       ) {
-        out.push({
-          time: t,
-          open: o,
-          high: h,
-          low: l,
-          close: c,
-          volume: typeof v === 'number' && Number.isFinite(v) ? v : 0,
-        });
+        const minT = Math.floor(t / 60) * 60;
+        const vol = typeof v === 'number' && Number.isFinite(v) ? v : 0;
+        const prev = bucketMap.get(minT);
+        if (!prev) {
+          bucketMap.set(minT, {
+            time: minT,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: vol,
+          });
+        } else {
+          prev.high = Math.max(prev.high, h);
+          prev.low = Math.min(prev.low, l);
+          prev.close = c;
+          prev.volume += vol;
+        }
       }
     }
-    return out;
+    return Array.from(bucketMap.values()).sort((a, b) => a.time - b.time);
   } catch {
     return [];
   }
@@ -866,36 +1258,15 @@ async function startServer() {
       const resolved = resolveSymbol(rawSymbol);
 
       if (resolved.exnessSymbol) {
-        const [exData, sqSpot] = await Promise.all([
-          getExnessInitialChart(resolved.exnessSymbol, interval),
-          resolved.swissquotePair
-            ? fetchSwissquoteSpot(resolved.swissquotePair)
-            : Promise.resolve(null),
-        ]);
+        const sqSpot = resolved.swissquotePair
+          ? await getSwissquoteSpotCached(resolved.swissquotePair, resolved.exnessSymbol)
+          : null;
+        const exData = await buildSeamlessExnessCandles(resolved, interval, sqSpot);
 
         if (exData.candles.length > 0) {
           const candles = exData.candles;
           const lastCandle = candles[candles.length - 1];
           const livePrice = sqSpot?.price ?? lastCandle.close;
-
-          if (sqSpot) {
-            const nowSec = Math.floor(Date.now() / 1000);
-            const { bucketTime } = getCandleBucketBounds(nowSec, interval);
-            if (bucketTime > lastCandle.time) {
-              candles.push({
-                time: bucketTime,
-                open: lastCandle.close,
-                high: Math.max(lastCandle.close, sqSpot.price),
-                low: Math.min(lastCandle.close, sqSpot.price),
-                close: sqSpot.price,
-                volume: 1,
-              });
-            } else {
-              lastCandle.close = sqSpot.price;
-              lastCandle.high = Math.max(lastCandle.high, sqSpot.price);
-              lastCandle.low = Math.min(lastCandle.low, sqSpot.price);
-            }
-          }
 
           const prevClose = exData.previousClose || livePrice;
           const change = livePrice - prevClose;
@@ -1148,7 +1519,7 @@ async function startServer() {
             ? getCachedExnessQuoteSummary(resolved.exnessSymbol)
             : null;
           const sqSpot = resolved.swissquotePair
-            ? await fetchSwissquoteSpot(resolved.swissquotePair)
+            ? await getSwissquoteSpotCached(resolved.swissquotePair, resolved.exnessSymbol)
             : null;
 
           if (exSummary && (sqSpot || resolved.exnessSymbol)) {
@@ -1339,6 +1710,12 @@ async function startServer() {
   app.listen(port, '0.0.0.0', () => {
     console.log(`Ledgerline Market Terminal listening on http://0.0.0.0:${port}`);
     warmExnessCacheInBackground(['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'XAGUSD', 'USOIL']);
+    // Continuously record live Swissquote Spot 1m OHLC candles in background
+    setInterval(() => {
+      for (const [exSym, sqPair] of Object.entries(SWISSQUOTE_PAIRS_BY_EXNESS)) {
+        void getSwissquoteSpotCached(sqPair, exSym);
+      }
+    }, 2000);
   });
 }
 

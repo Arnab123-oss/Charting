@@ -15,6 +15,8 @@ import {
   Logical,
   LogicalRange,
   SeriesType,
+  TickMarkType,
+  Time,
   UTCTimestamp,
 } from 'lightweight-charts';
 import { Copy, Edit3, Trash2 } from 'lucide-react';
@@ -82,6 +84,7 @@ interface TradingChartProps {
   liveStreaming: boolean;
   loading: boolean;
   onAddPriceLevel: (price: number) => void;
+  onRequestSilentRefresh?: () => void;
 }
 
 interface CrosshairReadout {
@@ -95,6 +98,58 @@ interface CrosshairReadout {
 }
 
 const QUICK_EDIT_COLORS = ['#26A69A', '#F59E0B', '#38BDF8', '#EF5350', '#E2E8F0'];
+
+const IST_TZ = 'Asia/Kolkata';
+const IST_YEAR_FMT = new Intl.DateTimeFormat('en-IN', { timeZone: IST_TZ, year: 'numeric' });
+const IST_MONTH_FMT = new Intl.DateTimeFormat('en-IN', { timeZone: IST_TZ, month: 'short' });
+const IST_DAY_FMT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: IST_TZ,
+  day: 'numeric',
+  month: 'short',
+});
+const IST_TIME_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: IST_TZ,
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+const IST_TIME_SEC_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: IST_TZ,
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+});
+const IST_CROSSHAIR_DATE_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: IST_TZ,
+  day: '2-digit',
+  month: 'short',
+  year: '2-digit',
+});
+const IST_CROSSHAIR_DATETIME_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: IST_TZ,
+  day: '2-digit',
+  month: 'short',
+  year: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+const IST_SINCE_DATE_FMT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: IST_TZ,
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
+
+function toDateFromChartTime(time: Time): Date | null {
+  if (typeof time === 'number') return new Date(time * 1000);
+  if (typeof time === 'string') return new Date(time);
+  if (time && typeof time === 'object' && 'year' in time) {
+    return new Date(Date.UTC(time.year, time.month - 1, time.day));
+  }
+  return null;
+}
 
 function cloneDrawing(d: ChartDrawing): ChartDrawing {
   return {
@@ -129,6 +184,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   liveStreaming,
   loading,
   onAddPriceLevel,
+  onRequestSilentRefresh,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -166,6 +222,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const onSelectDrawingRef = useRef(onSelectDrawing);
   const drawingsRef = useRef(drawings);
   const selectedDrawingIdRef = useRef(selectedDrawingId);
+  const onRequestSilentRefreshRef = useRef(onRequestSilentRefresh);
   const lastAppliedBatchNonceRef = useRef(0);
 
   hasMoreHistoryRef.current = hasMoreHistory;
@@ -173,6 +230,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   onLoadMoreHistoryRef.current = onLoadMoreHistory;
   onUpdateDrawingRef.current = onUpdateDrawing;
   onSelectDrawingRef.current = onSelectDrawing;
+  onRequestSilentRefreshRef.current = onRequestSilentRefresh;
   drawingsRef.current = drawings;
   selectedDrawingIdRef.current = selectedDrawingId;
 
@@ -604,6 +662,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           labelBackgroundColor: '#1E293B',
         },
       },
+      localization: {
+        locale: 'en-IN',
+        timeFormatter: (time: Time) => {
+          const d = toDateFromChartTime(time);
+          if (!d) return '';
+          if (interval === '1D' || interval === '1W') {
+            return IST_CROSSHAIR_DATE_FMT.format(d);
+          }
+          return `${IST_CROSSHAIR_DATETIME_FMT.format(d)} IST`;
+        },
+      },
       rightPriceScale: {
         borderColor: '#1F2937',
         minimumWidth: 82,
@@ -618,6 +687,24 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         secondsVisible: interval === '1m',
         rightOffset: 6,
         shiftVisibleRangeOnNewBar: false,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
+          const d = toDateFromChartTime(time);
+          if (!d) return null;
+          switch (tickMarkType) {
+            case TickMarkType.Year:
+              return IST_YEAR_FMT.format(d);
+            case TickMarkType.Month:
+              return IST_MONTH_FMT.format(d);
+            case TickMarkType.DayOfMonth:
+              return IST_DAY_FMT.format(d);
+            case TickMarkType.Time:
+              return IST_TIME_FMT.format(d);
+            case TickMarkType.TimeWithSeconds:
+              return IST_TIME_SEC_FMT.format(d);
+            default:
+              return IST_TIME_FMT.format(d);
+          }
+        },
       },
       handleScroll: {
         mouseWheel: true,
@@ -1133,9 +1220,82 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const isMarketActive =
       assetClass === 'crypto' || marketLag <= Math.max(step, 900);
 
+    // If multiple bars were missed (e.g. tab backgrounded or Exness archive lag), trigger silent exact OHLC backfill
+    if (elapsedSteps > 1 && isMarketActive && candidateTime > last.time) {
+      onRequestSilentRefreshRef.current?.();
+      if (elapsedSteps > 30) {
+        return;
+      }
+    }
+
+    const pushSeriesPoint = (bar: OhlcvCandle) => {
+      candleByTimeRef.current.set(bar.time, bar);
+      if (chartStyle === 'candles' || chartStyle === 'bars') {
+        mainSeries.update({
+          time: bar.time as UTCTimestamp,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+        });
+      } else {
+        mainSeries.update({
+          time: bar.time as UTCTimestamp,
+          value: bar.close,
+        });
+      }
+      if (volSeriesRef.current && bar.volume > 0) {
+        const up = bar.close >= bar.open;
+        volSeriesRef.current.update({
+          time: bar.time as UTCTimestamp,
+          value: bar.volume,
+          color: up ? 'rgba(38, 166, 154, 0.35)' : 'rgba(239, 83, 80, 0.35)',
+        });
+      }
+      const tailSlice = list.length > 260 ? list.slice(-260) : list;
+      if (emaSeriesRef.current) {
+        const emaData = computeEMA(tailSlice, 20);
+        const tail = emaData[emaData.length - 1];
+        if (tail) emaSeriesRef.current.update({ time: tail.time as UTCTimestamp, value: tail.value });
+      }
+      if (smaSeriesRef.current) {
+        const smaData = computeSMA(tailSlice, 50);
+        const tail = smaData[smaData.length - 1];
+        if (tail) smaSeriesRef.current.update({ time: tail.time as UTCTimestamp, value: tail.value });
+      }
+      if (bbUpperSeriesRef.current && bbLowerSeriesRef.current) {
+        const bb = computeBollingerBands(tailSlice, 20, 2);
+        const upperTail = bb.upper[bb.upper.length - 1];
+        const lowerTail = bb.lower[bb.lower.length - 1];
+        if (upperTail && lowerTail) {
+          bbUpperSeriesRef.current.update({ time: upperTail.time as UTCTimestamp, value: upperTail.value });
+          bbLowerSeriesRef.current.update({ time: lowerTail.time as UTCTimestamp, value: lowerTail.value });
+        }
+      }
+      if (rsiSeriesRef.current) {
+        const rsiData = computeRSI(tailSlice, 14);
+        const tail = rsiData[rsiData.length - 1];
+        if (tail) rsiSeriesRef.current.update({ time: tail.time as UTCTimestamp, value: tail.value });
+      }
+    };
+
     let activeCandle: OhlcvCandle;
     let openedNewBar = false;
     if (elapsedSteps > 0 && isMarketActive && candidateTime > last.time) {
+      // Fill any intermediate skipped bar timestamps sequentially before opening candidateTime
+      for (let k = 1; k < elapsedSteps; k++) {
+        const fillBar: OhlcvCandle = {
+          time: last.time + k * step,
+          open: last.close,
+          high: last.close,
+          low: last.close,
+          close: last.close,
+          volume: 0,
+        };
+        list.push(fillBar);
+        pushSeriesPoint(fillBar);
+      }
+
       activeCandle = {
         time: candidateTime,
         open: last.close,
@@ -1162,81 +1322,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
 
-    candleByTimeRef.current.set(activeCandle.time, activeCandle);
     livePriceRef.current = activeCandle.close;
 
     const isCandleUp = activeCandle.close >= activeCandle.open;
     const activeColor = isCandleUp ? '#26A69A' : '#EF5350';
-
+    pushSeriesPoint(activeCandle);
     if (chartStyle === 'candles' || chartStyle === 'bars') {
-      mainSeries.update({
-        time: activeCandle.time as UTCTimestamp,
-        open: activeCandle.open,
-        high: activeCandle.high,
-        low: activeCandle.low,
-        close: activeCandle.close,
-      });
       mainSeries.applyOptions({ priceLineColor: activeColor });
-    } else {
-      mainSeries.update({
-        time: activeCandle.time as UTCTimestamp,
-        value: activeCandle.close,
-      });
     }
 
     if (openedNewBar && chartRef.current && chartRef.current.timeScale().scrollPosition() >= -1) {
       chartRef.current.timeScale().scrollToRealTime();
-    }
-
-    if (volSeriesRef.current && activeCandle.volume > 0) {
-      volSeriesRef.current.update({
-        time: activeCandle.time as UTCTimestamp,
-        value: activeCandle.volume,
-        color: isCandleUp ? 'rgba(38, 166, 154, 0.35)' : 'rgba(239, 83, 80, 0.35)',
-      });
-    }
-
-    // Compute tail indicators over recent window for sub-millisecond performance even with 17,000+ bars
-    const tailSlice = list.length > 260 ? list.slice(-260) : list;
-
-    if (emaSeriesRef.current) {
-      const emaData = computeEMA(tailSlice, 20);
-      const tail = emaData[emaData.length - 1];
-      if (tail) {
-        emaSeriesRef.current.update({ time: tail.time as UTCTimestamp, value: tail.value });
-      }
-    }
-
-    if (smaSeriesRef.current) {
-      const smaData = computeSMA(tailSlice, 50);
-      const tail = smaData[smaData.length - 1];
-      if (tail) {
-        smaSeriesRef.current.update({ time: tail.time as UTCTimestamp, value: tail.value });
-      }
-    }
-
-    if (bbUpperSeriesRef.current && bbLowerSeriesRef.current) {
-      const bb = computeBollingerBands(tailSlice, 20, 2);
-      const upperTail = bb.upper[bb.upper.length - 1];
-      const lowerTail = bb.lower[bb.lower.length - 1];
-      if (upperTail && lowerTail) {
-        bbUpperSeriesRef.current.update({
-          time: upperTail.time as UTCTimestamp,
-          value: upperTail.value,
-        });
-        bbLowerSeriesRef.current.update({
-          time: lowerTail.time as UTCTimestamp,
-          value: lowerTail.value,
-        });
-      }
-    }
-
-    if (rsiSeriesRef.current) {
-      const rsiData = computeRSI(tailSlice, 14);
-      const tail = rsiData[rsiData.length - 1];
-      if (tail) {
-        rsiSeriesRef.current.update({ time: tail.time as UTCTimestamp, value: tail.value });
-      }
     }
 
     const change = activeCandle.close - activeCandle.open;
@@ -1801,11 +1897,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               <span className="hidden text-slate-500 xl:inline">
                 Since{' '}
                 <span className="text-slate-300">
-                  {new Date(oldestLoadedTime * 1000).toLocaleDateString('en-US', {
-                    month: 'short',
-                    day: 'numeric',
-                    year: 'numeric',
-                  })}
+                  {IST_SINCE_DATE_FMT.format(new Date(oldestLoadedTime * 1000))}
                 </span>
               </span>
             )}
@@ -2020,6 +2112,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         >
           Fit All
         </button>
+        <span className="pointer-events-none select-none pl-1 font-mono text-[11px] text-slate-400">
+          IST (UTC+5:30)
+        </span>
       </div>
 
       {/* Interactive Chart & Drawing Viewport */}
