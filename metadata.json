@@ -1,0 +1,6 @@
+{
+  "name": "Ledgerline",
+  "description": "Personal budgeting workspace that connects bank accounts, imports statements, and neatly categorizes expenses like food, rent, and utilities.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
