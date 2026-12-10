@@ -666,36 +666,43 @@ async function fetchYahoo1mCached(
   return candles;
 }
 
-async function fetchKrakenPaxg1mCached(): Promise<OhlcvCandle[]> {
-  const key = 'k_PAXGUSD';
+async function fetchBinancePaxg1mCached(): Promise<OhlcvCandle[]> {
+  const key = 'b_PAXGUSDT';
   const cached = bridge1mCache.get(key);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.candles;
   }
   try {
-    const res = await fetch('https://api.kraken.com/0/public/OHLC?pair=PAXGUSD&interval=1', {
-      headers: { 'User-Agent': 'Ledgerline/1.0' },
-      signal: AbortSignal.timeout(4000),
-    });
+    const res = await fetch(
+      'https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=1m&limit=240',
+      {
+        headers: { 'User-Agent': 'Ledgerline/1.0' },
+        signal: AbortSignal.timeout(4000),
+      }
+    );
     if (!res.ok) return cached?.candles ?? [];
-    const json = (await res.json()) as {
-      error?: string[];
-      result?: Record<string, Array<[number, string, string, string, string, string, string, number]>>;
-    };
-    if (json.error && json.error.length > 0) return cached?.candles ?? [];
-    const keyName = Object.keys(json.result ?? {}).find((k) => k !== 'last');
-    const rows = keyName ? json.result?.[keyName] ?? [] : [];
+    const rows = (await res.json()) as Array<
+      [number, string, string, string, string, string, number, string, number]
+    >;
+    if (!Array.isArray(rows)) return cached?.candles ?? [];
     const candles: OhlcvCandle[] = rows
       .map((r) => ({
-        time: Math.floor(Number(r[0]) / 60) * 60,
+        time: Math.floor(Number(r[0]) / 1000 / 60) * 60,
         open: Number(r[1]),
         high: Number(r[2]),
         low: Number(r[3]),
         close: Number(r[4]),
-        volume: Number(r[6]) || 1,
+        volume: Math.max(1, Math.round(Number(r[5]) * 100)),
       }))
-      .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close));
-    bridge1mCache.set(key, { expiresAt: Date.now() + 12_000, candles });
+      .filter(
+        (c) =>
+          Number.isFinite(c.time) &&
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.high) &&
+          Number.isFinite(c.low) &&
+          Number.isFinite(c.close)
+      );
+    bridge1mCache.set(key, { expiresAt: Date.now() + 10_000, candles });
     return candles;
   } catch {
     return cached?.candles ?? [];
@@ -736,88 +743,91 @@ async function buildSeamlessExnessCandles(
   const gapSec = nowMin - lastEx.time;
   if (gapSec > 60 && gapSec <= 4 * 3600) {
     const liveMap = getLive1mMap(exSym);
+    // Keep genuinely complete 1m live Spot bars (plus current active minute)
     const liveBars = Array.from(liveMap.values())
-      .filter((c) => c.time > lastEx.time && c.time <= nowMin)
+      .filter(
+        (c) =>
+          c.time > lastEx.time &&
+          c.time <= nowMin &&
+          (c.volume >= 5 || c.time === nowMin)
+      )
       .sort((a, b) => a.time - b.time);
 
     const earliestLiveTime = liveBars[0]?.time ?? nowMin + 60;
     const needExternalBridgeEnd = Math.min(nowMin, earliestLiveTime - 60);
 
     if (needExternalBridgeEnd > lastEx.time) {
-      const [yahoo1m, paxg1m] = await Promise.all([
-        fetchYahoo1mCached(resolved.yahooSymbol, lastEx.time - 300, nowSec + 60),
-        exSym === 'XAUUSD' ? fetchKrakenPaxg1mCached() : Promise.resolve([] as OhlcvCandle[]),
-      ]);
+      // For Gold (XAUUSD), liquid Binance PAXGUSDT tracks Spot Gold 1:1 with 0s lag across the entire gap
+      const binanceGold = exSym === 'XAUUSD' ? await fetchBinancePaxg1mCached() : [];
+      const primaryBridge =
+        exSym === 'XAUUSD' && binanceGold.length > 0
+          ? binanceGold
+          : await fetchYahoo1mCached(resolved.yahooSymbol, lastEx.time - 300, nowSec + 60);
 
-      // Apply basis-aligned Yahoo 1m bars for gap
-      const yahooInGap = yahoo1m.filter(
+      const gapBars = primaryBridge.filter(
         (c) => c.time > lastEx.time && c.time <= needExternalBridgeEnd
       );
-      if (yahooInGap.length > 0) {
-        const isSpotYahoo = resolved.assetClass === 'forex' || exSym === 'USOIL';
+
+      if (gapBars.length > 0) {
+        const isDirectSpot =
+          primaryBridge !== binanceGold &&
+          (resolved.assetClass === 'forex' || exSym === 'USOIL');
+
         let startBasis = 0;
         let endBasis = 0;
-        const firstY = yahooInGap[0];
-        const lastY = yahooInGap[yahooInGap.length - 1];
+        const firstG = gapBars[0];
+        const lastG = gapBars[gapBars.length - 1];
 
-        if (!isSpotYahoo) {
-          const refAtEx =
-            yahoo1m.find((c) => c.time === lastEx.time) ??
-            yahoo1m.filter((c) => c.time <= lastEx.time).pop() ??
-            firstY;
-          startBasis = lastEx.close - refAtEx.close;
-          if (sqSpot && Math.abs(nowMin - lastY.time) <= 180) {
-            endBasis = sqSpot.price - lastY.close;
+        if (!isDirectSpot) {
+          // Median spread across overlapping Exness + bridge minutes avoids single-tick basis skew
+          const diffs: number[] = [];
+          for (let offset = 0; offset <= 120; offset += 60) {
+            const exSample = mergedMap.get(lastEx.time - offset);
+            const brSample = primaryBridge.find((c) => c.time === lastEx.time - offset);
+            if (exSample && brSample) {
+              diffs.push(exSample.close - brSample.close);
+            }
+          }
+          if (diffs.length > 0) {
+            diffs.sort((a, b) => a - b);
+            startBasis = diffs[Math.floor(diffs.length / 2)];
+          } else {
+            const refAtEx =
+              primaryBridge.find((c) => c.time === lastEx.time) ??
+              primaryBridge.filter((c) => c.time <= lastEx.time).pop() ??
+              firstG;
+            startBasis = lastEx.close - refAtEx.close;
+          }
+
+          // Compute right-hand endBasis strictly at matched (or immediately adjacent) timestamps
+          const firstCompleteLive = liveBars[0];
+          const brAtLiveStart = firstCompleteLive
+            ? primaryBridge.find((c) => c.time === firstCompleteLive.time)
+            : undefined;
+
+          if (firstCompleteLive && brAtLiveStart) {
+            endBasis = firstCompleteLive.open - brAtLiveStart.open;
+          } else if (firstCompleteLive && lastG.time === firstCompleteLive.time - 60) {
+            endBasis = firstCompleteLive.open - lastG.close;
+          } else if (sqSpot && lastG.time === nowMin) {
+            endBasis = sqSpot.price - lastG.close;
           } else {
             endBasis = startBasis;
           }
         }
 
-        const span = Math.max(1, lastY.time - firstY.time);
-        for (const yc of yahooInGap) {
-          const frac = (yc.time - firstY.time) / span;
+        const span = Math.max(1, lastG.time - firstG.time);
+        for (const bc of gapBars) {
+          const frac = (bc.time - firstG.time) / span;
           const basis = startBasis + (endBasis - startBasis) * frac;
-          mergedMap.set(yc.time, {
-            time: yc.time,
-            open: yc.open + basis,
-            high: yc.high + basis,
-            low: yc.low + basis,
-            close: yc.close + basis,
-            volume: yc.volume || 1,
+          mergedMap.set(bc.time, {
+            time: bc.time,
+            open: bc.open + basis,
+            high: bc.high + basis,
+            low: bc.low + basis,
+            close: bc.close + basis,
+            volume: bc.volume || 1,
           });
-        }
-      }
-
-      // Fill remaining trailing minutes up to liveMap / nowMin for Gold using PAXG 1m if Yahoo Futures lags ~10m
-      if (exSym === 'XAUUSD' && paxg1m.length > 0) {
-        const latestBeforePaxg = Array.from(mergedMap.values()).sort((a, b) => a.time - b.time).pop() ?? lastEx;
-        if (latestBeforePaxg.time < needExternalBridgeEnd) {
-          const paxgGap = paxg1m.filter(
-            (c) => c.time > latestBeforePaxg.time && c.time <= needExternalBridgeEnd
-          );
-          if (paxgGap.length > 0) {
-            const paxgRef =
-              paxg1m.find((c) => c.time === latestBeforePaxg.time) ??
-              paxg1m.filter((c) => c.time <= latestBeforePaxg.time).pop() ??
-              paxgGap[0];
-            const firstP = paxgGap[0];
-            const lastP = paxgGap[paxgGap.length - 1];
-            const startBasis = latestBeforePaxg.close - paxgRef.close;
-            const endBasis = sqSpot ? sqSpot.price - lastP.close : startBasis;
-            const span = Math.max(1, lastP.time - firstP.time);
-            for (const pc of paxgGap) {
-              const frac = (pc.time - firstP.time) / span;
-              const basis = startBasis + (endBasis - startBasis) * frac;
-              mergedMap.set(pc.time, {
-                time: pc.time,
-                open: pc.open + basis,
-                high: pc.high + basis,
-                low: pc.low + basis,
-                close: pc.close + basis,
-                volume: Math.max(1, Math.round(pc.volume * 10)),
-              });
-            }
-          }
         }
       }
     }
@@ -1105,6 +1115,10 @@ async function fetchYahoo1mWindow(
         const minT = Math.floor(t / 60) * 60;
         const vol = typeof v === 'number' && Number.isFinite(v) ? v : 0;
         const prev = bucketMap.get(minT);
+        // Ignore off-minute zero-volume regularMarketTime snapshot duplicates if we already have the minute candle
+        if (prev && t % 60 !== 0 && vol === 0) {
+          continue;
+        }
         if (!prev) {
           bucketMap.set(minT, {
             time: minT,
