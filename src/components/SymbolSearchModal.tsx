@@ -7,7 +7,8 @@ interface SymbolSearchModalProps {
   onClose: () => void;
   watchlistSymbols: string[];
   isLightTheme?: boolean;
-  onSelectSymbol: (symbol: string) => void;
+  mode?: 'switch' | 'add-tab';
+  onSelectSymbol: (symbol: string, displaySymbol?: string) => void;
   onAddToWatchlist: (symbol: string) => void;
 }
 
@@ -24,6 +25,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
   onClose,
   watchlistSymbols,
   isLightTheme = false,
+  mode = 'switch',
   onSelectSymbol,
   onAddToWatchlist,
 }) => {
@@ -94,7 +96,11 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search any asset: XAUUSD, BTC, EURUSD, USDINR, WTI, AAPL, RELIANCE.NS..."
+            placeholder={
+              mode === 'add-tab'
+                ? 'Search asset to open in a new tab: XAUUSD, ETH, NVDA, USDJPY...'
+                : 'Search any asset: XAUUSD, BTC, EURUSD, USDINR, WTI, AAPL, RELIANCE.NS...'
+            }
             className={`flex-1 bg-transparent text-sm placeholder-slate-400 focus:outline-none ${
               isLightTheme ? 'text-slate-900' : 'text-slate-100'
             }`}
@@ -166,7 +172,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      onSelectSymbol(item.symbol);
+                      onSelectSymbol(item.symbol, item.displaySymbol);
                       onClose();
                     }}
                     className="flex min-w-0 flex-1 items-center justify-between gap-4 text-left"

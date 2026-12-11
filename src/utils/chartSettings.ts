@@ -73,8 +73,11 @@ export const LAYOUT_THEME_PRESETS: Record<
     gridColor: string;
     axisTextColor: string;
     crosshairColor: string;
+    legendTextColor: string;
     upCandleColor: string;
     downCandleColor: string;
+    borderUpColor: string;
+    borderDownColor: string;
     wickUpColor: string;
     wickDownColor: string;
   }
@@ -86,8 +89,11 @@ export const LAYOUT_THEME_PRESETS: Record<
     gridColor: '#1A202C',
     axisTextColor: '#94A3B8',
     crosshairColor: '#475569',
+    legendTextColor: '#FFFFFF',
     upCandleColor: '#26A69A',
     downCandleColor: '#EF5350',
+    borderUpColor: '#26A69A',
+    borderDownColor: '#EF5350',
     wickUpColor: '#26A69A',
     wickDownColor: '#EF5350',
   },
@@ -98,8 +104,11 @@ export const LAYOUT_THEME_PRESETS: Record<
     gridColor: '#141D2E',
     axisTextColor: '#8B9BB4',
     crosshairColor: '#3B4C66',
+    legendTextColor: '#FFFFFF',
     upCandleColor: '#22C55E',
     downCandleColor: '#F43F5E',
+    borderUpColor: '#22C55E',
+    borderDownColor: '#F43F5E',
     wickUpColor: '#22C55E',
     wickDownColor: '#F43F5E',
   },
@@ -110,10 +119,28 @@ export const LAYOUT_THEME_PRESETS: Record<
     gridColor: '#EEF2F6',
     axisTextColor: '#475569',
     crosshairColor: '#64748B',
+    legendTextColor: '#0F172A',
     upCandleColor: '#089981',
     downCandleColor: '#F23645',
+    borderUpColor: '#089981',
+    borderDownColor: '#F23645',
     wickUpColor: '#089981',
     wickDownColor: '#F23645',
+  },
+  monochrome: {
+    label: 'Classic B&W',
+    description: 'Light chart · B&W candles',
+    chartBgColor: '#E2E8F0',
+    gridColor: '#CBD5E1',
+    axisTextColor: '#1E293B',
+    crosshairColor: '#475569',
+    legendTextColor: '#FFFFFF',
+    upCandleColor: '#FFFFFF',
+    downCandleColor: '#000000',
+    borderUpColor: '#000000',
+    borderDownColor: '#000000',
+    wickUpColor: '#000000',
+    wickDownColor: '#000000',
   },
 };
 
@@ -122,12 +149,26 @@ export const CANDLE_COLOR_PRESETS: {
   label: string;
   up: string;
   down: string;
+  borderUp?: string;
+  borderDown?: string;
+  wickUp?: string;
+  wickDown?: string;
 }[] = [
   { id: 'classic', label: 'Teal / Coral', up: '#26A69A', down: '#EF5350' },
   { id: 'tv', label: 'TradingView', up: '#089981', down: '#F23645' },
   { id: 'emerald', label: 'Emerald / Rose', up: '#10B981', down: '#F43F5E' },
   { id: 'sky', label: 'Blue / Amber', up: '#2563EB', down: '#F59E0B' },
   { id: 'mono', label: 'Slate / Crimson', up: '#CBD5E1', down: '#EF4444' },
+  {
+    id: 'bw',
+    label: 'Black & White',
+    up: '#FFFFFF',
+    down: '#000000',
+    borderUp: '#000000',
+    borderDown: '#000000',
+    wickUp: '#000000',
+    wickDown: '#000000',
+  },
 ];
 
 export const DEFAULT_CHART_SETTINGS: ChartSettings = {
@@ -138,11 +179,16 @@ export const DEFAULT_CHART_SETTINGS: ChartSettings = {
   axisTextColor: LAYOUT_THEME_PRESETS.dark.axisTextColor,
   upCandleColor: LAYOUT_THEME_PRESETS.dark.upCandleColor,
   downCandleColor: LAYOUT_THEME_PRESETS.dark.downCandleColor,
+  borderUpColor: LAYOUT_THEME_PRESETS.dark.borderUpColor,
+  borderDownColor: LAYOUT_THEME_PRESETS.dark.borderDownColor,
   wickUpColor: LAYOUT_THEME_PRESETS.dark.wickUpColor,
   wickDownColor: LAYOUT_THEME_PRESETS.dark.wickDownColor,
+  showBorders: true,
   showWicks: true,
   showPriceLine: true,
   showCountdown: true,
+  legendTextColor: LAYOUT_THEME_PRESETS.dark.legendTextColor,
+  legendUseCandleColors: false,
   timezone: 'Asia/Kolkata',
   crosshairColor: LAYOUT_THEME_PRESETS.dark.crosshairColor,
 };
@@ -154,13 +200,35 @@ export function loadSavedChartSettings(): ChartSettings {
     const raw = localStorage.getItem(CHART_SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_CHART_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<ChartSettings>;
+    const theme: LayoutThemeId =
+      parsed.theme === 'light' ||
+      parsed.theme === 'midnight' ||
+      parsed.theme === 'dark' ||
+      parsed.theme === 'monochrome'
+        ? parsed.theme
+        : DEFAULT_CHART_SETTINGS.theme;
     return {
       ...DEFAULT_CHART_SETTINGS,
       ...parsed,
-      theme:
-        parsed.theme === 'light' || parsed.theme === 'midnight' || parsed.theme === 'dark'
-          ? parsed.theme
-          : DEFAULT_CHART_SETTINGS.theme,
+      borderUpColor:
+        parsed.borderUpColor ??
+        parsed.upCandleColor ??
+        DEFAULT_CHART_SETTINGS.borderUpColor,
+      borderDownColor:
+        parsed.borderDownColor ??
+        parsed.downCandleColor ??
+        DEFAULT_CHART_SETTINGS.borderDownColor,
+      showBorders:
+        typeof parsed.showBorders === 'boolean'
+          ? parsed.showBorders
+          : DEFAULT_CHART_SETTINGS.showBorders,
+      legendTextColor:
+        parsed.legendTextColor ?? LAYOUT_THEME_PRESETS[theme].legendTextColor,
+      legendUseCandleColors:
+        typeof parsed.legendUseCandleColors === 'boolean'
+          ? parsed.legendUseCandleColors
+          : DEFAULT_CHART_SETTINGS.legendUseCandleColors,
+      theme,
     };
   } catch {
     return DEFAULT_CHART_SETTINGS;

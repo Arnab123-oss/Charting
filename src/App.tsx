@@ -3,14 +3,26 @@ import {
   Activity,
   BarChart2,
   CandlestickChart,
+  Check,
+  ChevronDown,
   Layers,
   LineChart,
   PanelRightClose,
   PanelRightOpen,
+  Pause,
+  Play,
+  Plus,
   RefreshCw,
+  Rewind,
+  Save,
+  Scissors,
   Search,
   Settings,
+  SkipBack,
+  SkipForward,
+  SlidersHorizontal,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import { ChartSettingsModal } from './components/ChartSettingsModal';
 import { DrawingToolbar } from './components/DrawingToolbar';
@@ -36,6 +48,8 @@ import {
 import {
   CHART_SETTINGS_STORAGE_KEY,
   DEFAULT_CHART_SETTINGS,
+  getTimezoneOption,
+  LAYOUT_THEME_PRESETS,
   loadSavedChartSettings,
 } from './utils/chartSettings';
 import { formatMarketPrice } from './utils/indicators';
@@ -72,23 +86,20 @@ const CHART_STYLES: { id: ChartStyle; label: string; icon: typeof CandlestickCha
   { id: 'line', label: 'Line', icon: LineChart },
 ];
 
-const INDICATORS: { id: IndicatorId; label: string }[] = [
-  { id: 'volume', label: 'Vol' },
-  { id: 'ema20', label: 'EMA 20' },
-  { id: 'sma50', label: 'SMA 50' },
-  { id: 'bb', label: 'BB(20)' },
-  { id: 'rsi', label: 'RSI(14)' },
-  { id: 'orderflow', label: 'Orderflow' },
+const INDICATORS: { id: IndicatorId; label: string; fullLabel: string }[] = [
+  { id: 'volume', label: 'Vol', fullLabel: 'Volume' },
+  { id: 'ema20', label: 'EMA 20', fullLabel: 'EMA 20 (Exponential)' },
+  { id: 'sma50', label: 'SMA 50', fullLabel: 'SMA 50 (Simple)' },
+  { id: 'bb', label: 'BB(20)', fullLabel: 'Bollinger Bands (20)' },
+  { id: 'rsi', label: 'RSI(14)', fullLabel: 'RSI (14)' },
+  { id: 'orderflow', label: 'Orderflow', fullLabel: 'Orderflow Footprint' },
 ];
 
 export default function App() {
   const [activeSymbol, setActiveSymbol] = useState<string>('GC=F');
   const [interval, setIntervalState] = useState<ChartInterval>('15m');
   const [chartStyle, setChartStyle] = useState<ChartStyle>('candles');
-  const [activeIndicators, setActiveIndicators] = useState<IndicatorId[]>([
-    'volume',
-    'ema20',
-  ]);
+  const [activeIndicators, setActiveIndicators] = useState<IndicatorId[]>([]);
   const [liveStreaming, setLiveStreaming] = useState(true);
 
   const [watchlist, setWatchlist] = useState<string[]>(() => {
@@ -153,7 +164,31 @@ export default function App() {
     candles: OhlcvCandle[];
   } | null>(null);
 
+  const [assetTabs, setAssetTabs] = useState<{ label: string; symbol: string }[]>(() => {
+    try {
+      const saved = localStorage.getItem('ledgerline_asset_tabs_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (
+          Array.isArray(parsed) &&
+          parsed.every(
+            (item) =>
+              item &&
+              typeof item.symbol === 'string' &&
+              typeof item.label === 'string'
+          )
+        ) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Fallback to default tabs
+    }
+    return QUICK_MARKETS;
+  });
+
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchMode, setSearchMode] = useState<'switch' | 'add-tab'>('switch');
   const [watchlistOpen, setWatchlistOpen] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('ledgerline_watchlist_open_v1');
@@ -177,6 +212,19 @@ export default function App() {
     }
     return [];
   });
+  const [activeLayoutId, setActiveLayoutId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('ledgerline_active_layout_v1') || null;
+    } catch {
+      return null;
+    }
+  });
+  const [layoutSaveFeedback, setLayoutSaveFeedback] = useState(false);
+  const [chartStyleMenuOpen, setChartStyleMenuOpen] = useState(false);
+  const [indicatorsMenuOpen, setIndicatorsMenuOpen] = useState(false);
+  const [replayPhase, setReplayPhase] = useState<'off' | 'selecting' | 'paused' | 'playing'>('off');
+  const [replayCutoffIndex, setReplayCutoffIndex] = useState<number | null>(null);
+  const [replaySpeedMs, setReplaySpeedMs] = useState<number>(800);
   const [chartSettings, setChartSettings] = useState<ChartSettings>(() =>
     loadSavedChartSettings()
   );
@@ -187,6 +235,8 @@ export default function App() {
     nonce: number;
   } | null>(null);
 
+  const chartStyleMenuRef = useRef<HTMLDivElement>(null);
+  const indicatorsMenuRef = useRef<HTMLDivElement>(null);
   const chartCacheRef = useRef<
     Map<string, { data: MarketChartPayload; cachedAt: number }>
   >(new Map());
@@ -203,6 +253,14 @@ export default function App() {
 
   useEffect(() => {
     try {
+      localStorage.setItem('ledgerline_asset_tabs_v1', JSON.stringify(assetTabs));
+    } catch {
+      // ignore storage errors
+    }
+  }, [assetTabs]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem('ledgerline_watchlist_open_v1', String(watchlistOpen));
     } catch {
       // ignore storage errors
@@ -216,6 +274,51 @@ export default function App() {
       // ignore storage errors
     }
   }, [savedLayouts]);
+
+  useEffect(() => {
+    try {
+      if (activeLayoutId) {
+        localStorage.setItem('ledgerline_active_layout_v1', activeLayoutId);
+      } else {
+        localStorage.removeItem('ledgerline_active_layout_v1');
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeLayoutId]);
+
+  useEffect(() => {
+    if (!chartStyleMenuOpen && !indicatorsMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        chartStyleMenuOpen &&
+        chartStyleMenuRef.current &&
+        !chartStyleMenuRef.current.contains(target)
+      ) {
+        setChartStyleMenuOpen(false);
+      }
+      if (
+        indicatorsMenuOpen &&
+        indicatorsMenuRef.current &&
+        !indicatorsMenuRef.current.contains(target)
+      ) {
+        setIndicatorsMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setChartStyleMenuOpen(false);
+        setIndicatorsMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [chartStyleMenuOpen, indicatorsMenuOpen]);
 
   useEffect(() => {
     try {
@@ -253,6 +356,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setSearchMode('switch');
         setSearchOpen((prev) => !prev);
       }
     };
@@ -382,8 +486,49 @@ export default function App() {
     setHasMoreHistory(false);
     setLoadingMoreHistory(false);
     setOlderCandlesBatch(null);
+    setReplayPhase('off');
+    setReplayCutoffIndex(null);
     fetchActiveChart(false);
   }, [fetchActiveChart]);
+
+  const totalCandles = chartData?.candles.length ?? 0;
+  const isReplayActive = replayPhase !== 'off';
+  const isReplayCutActive = replayPhase === 'paused' || replayPhase === 'playing';
+
+  // Auto-advance Bar Replay playback
+  useEffect(() => {
+    if (replayPhase !== 'playing' || totalCandles < 2) return;
+    const timer = window.setInterval(() => {
+      setReplayCutoffIndex((prev) => {
+        const current = prev ?? totalCandles - 1;
+        if (current >= totalCandles - 1) {
+          setReplayPhase('paused');
+          return totalCandles - 1;
+        }
+        const next = current + 1;
+        if (next >= totalCandles - 1) {
+          setReplayPhase('paused');
+        }
+        return next;
+      });
+    }, replaySpeedMs);
+    return () => window.clearInterval(timer);
+  }, [replayPhase, replaySpeedMs, totalCandles]);
+
+  // Esc key cancels Bar Replay bar selection cleanly
+  useEffect(() => {
+    if (replayPhase !== 'selecting') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setReplayPhase((prev) =>
+          prev === 'selecting' ? (replayCutoffIndex !== null ? 'paused' : 'off') : prev
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [replayPhase, replayCutoffIndex]);
 
   // Quietly prefetch companion intraday timeframes for the active symbol so TF switching is 0ms
   useEffect(() => {
@@ -463,18 +608,41 @@ export default function App() {
     );
   };
 
-  const handleAddPriceLevel = (price: number) => {
-    setPriceLevels((prev) => [
-      ...prev,
-      {
-        id: `lvl-${Date.now()}`,
-        symbol: activeSymbol,
-        price,
-        label: 'Level',
-        color: '#F59E0B',
-      },
-    ]);
-  };
+  const handleAddPriceLevel = useCallback(
+    (price: number) => {
+      const targetSymbol = chartData?.symbol ?? activeSymbol;
+      setPriceLevels((prev) => {
+        const existingForSymbol = prev.filter(
+          (l) => l.symbol.toUpperCase() === targetSymbol.toUpperCase()
+        );
+        if (existingForSymbol.some((l) => Math.abs(l.price - price) < 1e-8)) {
+          return prev;
+        }
+        const label =
+          existingForSymbol.length === 0 ? 'Level' : `Level ${existingForSymbol.length + 1}`;
+        return [
+          ...prev,
+          {
+            id: `lvl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            symbol: targetSymbol,
+            price,
+            label,
+            color: '#F59E0B',
+          },
+        ];
+      });
+    },
+    [chartData?.symbol, activeSymbol]
+  );
+
+  const handleRemovePriceLevel = useCallback((id: string) => {
+    setPriceLevels((prev) => prev.filter((l) => l.id !== id));
+  }, []);
+
+  const handleClearPriceLevels = useCallback(() => {
+    const targetSymbol = (chartData?.symbol ?? activeSymbol).toUpperCase();
+    setPriceLevels((prev) => prev.filter((l) => l.symbol.toUpperCase() !== targetSymbol));
+  }, [chartData?.symbol, activeSymbol]);
 
   const handleAddToWatchlist = (symbol: string) => {
     setWatchlist((prev) =>
@@ -484,6 +652,32 @@ export default function App() {
 
   const handleRemoveFromWatchlist = (symbol: string) => {
     setWatchlist((prev) => prev.filter((s) => s.toUpperCase() !== symbol.toUpperCase()));
+  };
+
+  const handleCloseAssetTab = (symbolToClose: string) => {
+    const idx = assetTabs.findIndex(
+      (t) => t.symbol.toUpperCase() === symbolToClose.toUpperCase()
+    );
+    if (idx === -1) return;
+    const nextTabs = assetTabs.filter((_, i) => i !== idx);
+    setAssetTabs(nextTabs);
+    if (
+      activeSymbol.toUpperCase() === symbolToClose.toUpperCase() &&
+      nextTabs.length > 0
+    ) {
+      const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)];
+      if (fallback) setActiveSymbol(fallback.symbol);
+    }
+  };
+
+  const handleAddAssetTab = (symbol: string, displayLabel?: string) => {
+    const label = (displayLabel && displayLabel.trim()) || symbol;
+    setAssetTabs((prev) => {
+      const exists = prev.some((t) => t.symbol.toUpperCase() === symbol.toUpperCase());
+      if (exists) return prev;
+      return [...prev, { symbol, label }];
+    });
+    setActiveSymbol(symbol);
   };
 
   const activeDisplaySymbol = chartData?.symbol ?? activeSymbol;
@@ -552,6 +746,63 @@ export default function App() {
     [selectedDrawingId]
   );
 
+  const activeLayout = useMemo(
+    () => (activeLayoutId ? savedLayouts.find((l) => l.id === activeLayoutId) ?? null : null),
+    [savedLayouts, activeLayoutId]
+  );
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!activeLayout) return false;
+    const currentSym = (chartData?.symbol ?? activeSymbol).toUpperCase();
+    if (currentSym !== activeLayout.symbol.toUpperCase()) return true;
+    if (interval !== activeLayout.interval) return true;
+    if (chartStyle !== activeLayout.chartStyle) return true;
+    const curInd = [...activeIndicators].sort().join(',');
+    const layInd = [...activeLayout.activeIndicators].sort().join(',');
+    if (curInd !== layInd) return true;
+    if (JSON.stringify(activeDrawings) !== JSON.stringify(activeLayout.drawings)) return true;
+    if (JSON.stringify(activePriceLevels) !== JSON.stringify(activeLayout.priceLevels)) return true;
+    if (activeLayout.settings) {
+      const theme = activeLayout.settings.theme ?? DEFAULT_CHART_SETTINGS.theme;
+      const normalizedLaySettings: ChartSettings = {
+        ...DEFAULT_CHART_SETTINGS,
+        ...activeLayout.settings,
+        borderUpColor:
+          activeLayout.settings.borderUpColor ??
+          activeLayout.settings.upCandleColor ??
+          DEFAULT_CHART_SETTINGS.borderUpColor,
+        borderDownColor:
+          activeLayout.settings.borderDownColor ??
+          activeLayout.settings.downCandleColor ??
+          DEFAULT_CHART_SETTINGS.borderDownColor,
+        showBorders:
+          typeof activeLayout.settings.showBorders === 'boolean'
+            ? activeLayout.settings.showBorders
+            : DEFAULT_CHART_SETTINGS.showBorders,
+        legendTextColor:
+          activeLayout.settings.legendTextColor ??
+          LAYOUT_THEME_PRESETS[theme]?.legendTextColor ??
+          DEFAULT_CHART_SETTINGS.legendTextColor,
+        legendUseCandleColors:
+          typeof activeLayout.settings.legendUseCandleColors === 'boolean'
+            ? activeLayout.settings.legendUseCandleColors
+            : DEFAULT_CHART_SETTINGS.legendUseCandleColors,
+      };
+      if (JSON.stringify(chartSettings) !== JSON.stringify(normalizedLaySettings)) return true;
+    }
+    return false;
+  }, [
+    activeLayout,
+    chartData?.symbol,
+    activeSymbol,
+    interval,
+    chartStyle,
+    activeIndicators,
+    activeDrawings,
+    activePriceLevels,
+    chartSettings,
+  ]);
+
   const handleSaveLayout = useCallback(
     (name: string) => {
       const targetSymbol = chartData?.symbol ?? activeSymbol;
@@ -574,6 +825,7 @@ export default function App() {
         savedAt: Date.now(),
       };
       setSavedLayouts((prev) => [newLayout, ...prev]);
+      setActiveLayoutId(newLayout.id);
     },
     [
       chartData?.symbol,
@@ -614,6 +866,9 @@ export default function App() {
             : lay
         )
       );
+      setActiveLayoutId(layoutId);
+      setLayoutSaveFeedback(true);
+      window.setTimeout(() => setLayoutSaveFeedback(false), 1800);
     },
     [
       chartData?.symbol,
@@ -652,15 +907,46 @@ export default function App() {
     setChartStyle(layout.chartStyle);
     setActiveIndicators([...layout.activeIndicators]);
     if (layout.settings) {
-      setChartSettings({ ...DEFAULT_CHART_SETTINGS, ...layout.settings });
+      const theme = layout.settings.theme ?? DEFAULT_CHART_SETTINGS.theme;
+      setChartSettings({
+        ...DEFAULT_CHART_SETTINGS,
+        ...layout.settings,
+        borderUpColor:
+          layout.settings.borderUpColor ??
+          layout.settings.upCandleColor ??
+          DEFAULT_CHART_SETTINGS.borderUpColor,
+        borderDownColor:
+          layout.settings.borderDownColor ??
+          layout.settings.downCandleColor ??
+          DEFAULT_CHART_SETTINGS.borderDownColor,
+        showBorders:
+          typeof layout.settings.showBorders === 'boolean'
+            ? layout.settings.showBorders
+            : DEFAULT_CHART_SETTINGS.showBorders,
+        legendTextColor:
+          layout.settings.legendTextColor ??
+          LAYOUT_THEME_PRESETS[theme]?.legendTextColor ??
+          DEFAULT_CHART_SETTINGS.legendTextColor,
+        legendUseCandleColors:
+          typeof layout.settings.legendUseCandleColors === 'boolean'
+            ? layout.settings.legendUseCandleColors
+            : DEFAULT_CHART_SETTINGS.legendUseCandleColors,
+      });
     }
+    setActiveLayoutId(layout.id);
     setActiveTool('cursor');
     setSelectedDrawingId(null);
   }, []);
 
-  const handleDeleteLayout = useCallback((layoutId: string) => {
-    setSavedLayouts((prev) => prev.filter((l) => l.id !== layoutId));
-  }, []);
+  const handleDeleteLayout = useCallback(
+    (layoutId: string) => {
+      setSavedLayouts((prev) => prev.filter((l) => l.id !== layoutId));
+      if (activeLayoutId === layoutId) {
+        setActiveLayoutId(null);
+      }
+    },
+    [activeLayoutId]
+  );
 
   const handleSelectAndFocusDrawing = useCallback((d: ChartDrawing) => {
     setActiveTool('cursor');
@@ -681,24 +967,39 @@ export default function App() {
     [selectedDrawingId]
   );
 
-  const displayPrice =
-    liveQuoteOverride &&
-    chartData &&
-    liveQuoteOverride.symbol.toUpperCase() === chartData.symbol.toUpperCase()
-      ? liveQuoteOverride.price
-      : chartData?.price ?? 0;
+  const replayActiveBar =
+    isReplayCutActive &&
+    replayCutoffIndex !== null &&
+    chartData?.candles[replayCutoffIndex]
+      ? chartData.candles[replayCutoffIndex]
+      : null;
 
-  const displayChange = chartData
+  const displayPrice = replayActiveBar
+    ? replayActiveBar.close
+    : liveQuoteOverride &&
+      chartData &&
+      liveQuoteOverride.symbol.toUpperCase() === chartData.symbol.toUpperCase()
+    ? liveQuoteOverride.price
+    : chartData?.price ?? 0;
+
+  const displayChange = replayActiveBar
+    ? replayActiveBar.close - replayActiveBar.open
+    : chartData
     ? displayPrice - chartData.previousClose
     : 0;
-  const displayChangePercent =
-    chartData && chartData.previousClose > 0
-      ? (displayChange / chartData.previousClose) * 100
-      : chartData?.changePercent ?? 0;
+  const displayChangePercent = replayActiveBar
+    ? replayActiveBar.open > 0
+      ? (displayChange / replayActiveBar.open) * 100
+      : 0
+    : chartData && chartData.previousClose > 0
+    ? (displayChange / chartData.previousClose) * 100
+    : chartData?.changePercent ?? 0;
   const isPositive = displayChange >= 0;
 
   const isLightTheme = chartSettings.theme === 'light';
   const isMidnightTheme = chartSettings.theme === 'midnight';
+  const uiUpColor = isLightTheme ? '#089981' : '#26A69A';
+  const uiDownColor = isLightTheme ? '#F23645' : '#EF5350';
   const shellBg = isLightTheme
     ? 'bg-slate-50 text-slate-900'
     : isMidnightTheme
@@ -728,7 +1029,11 @@ export default function App() {
     : 'border-teal-500/50 bg-teal-500/15 text-teal-300';
 
   return (
-    <div className={`flex h-screen flex-col overflow-hidden ${shellBg}`}>
+    <div
+      className={`flex h-screen flex-col overflow-hidden ${shellBg} ${
+        isLightTheme ? 'theme-light' : ''
+      }`}
+    >
       {/* Top Bar Contract: 3 clean zones separated by gap-8 */}
       <header
         className={`flex h-14 shrink-0 items-center justify-between gap-8 border-b px-4 sm:px-6 ${chromeBg}`}
@@ -754,40 +1059,80 @@ export default function App() {
           </span>
         </div>
 
-        {/* Zone 2: Clean single-line Market Quick Links */}
+        {/* Zone 2: Closable Asset Tabs + Add Asset Tab (+) */}
         <nav
-          className={`hidden items-center gap-6 text-xs font-medium md:flex ${
+          aria-label="Asset Tabs"
+          className={`toolbar-scroll hidden min-w-0 items-center gap-4 overflow-x-auto py-2 text-xs font-medium md:flex ${
             isLightTheme ? 'text-slate-500' : 'text-slate-400'
           }`}
         >
-          {QUICK_MARKETS.map((item) => {
+          {assetTabs.map((item) => {
             const isActive = activeSymbol.toUpperCase() === item.symbol.toUpperCase();
             return (
-              <button
-                key={item.symbol}
-                type="button"
-                onClick={() => setActiveSymbol(item.symbol)}
-                className={`whitespace-nowrap shrink-0 transition-colors ${
-                  isLightTheme ? 'hover:text-slate-900' : 'hover:text-white'
-                } ${
-                  isActive
-                    ? `${
-                        isLightTheme ? 'text-slate-900 decoration-teal-600' : 'text-white decoration-teal-400'
-                      } underline underline-offset-8`
-                    : ''
-                }`}
-              >
-                {item.label}
-              </button>
+              <div key={item.symbol} className="group relative inline-flex shrink-0 items-center">
+                <button
+                  type="button"
+                  onClick={() => setActiveSymbol(item.symbol)}
+                  className={`whitespace-nowrap pr-4 py-0.5 transition-colors ${
+                    isLightTheme ? 'hover:text-slate-900' : 'hover:text-white'
+                  } ${
+                    isActive
+                      ? `${
+                          isLightTheme
+                            ? 'text-slate-900 decoration-teal-600'
+                            : 'text-white decoration-teal-400'
+                        } underline underline-offset-8`
+                      : ''
+                  }`}
+                >
+                  {item.label}
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCloseAssetTab(item.symbol);
+                  }}
+                  title={`Close ${item.label} tab`}
+                  aria-label={`Close ${item.label} tab`}
+                  className={`absolute -top-0.5 right-0 flex h-3.5 w-3.5 items-center justify-center rounded-full transition-colors ${
+                    isLightTheme
+                      ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-800'
+                      : 'text-slate-500 hover:bg-[#2A2E39] hover:text-slate-100'
+                  }`}
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </div>
             );
           })}
+
+          <button
+            type="button"
+            onClick={() => {
+              setSearchMode('add-tab');
+              setSearchOpen(true);
+            }}
+            title="Add asset in new tab"
+            aria-label="Add asset in new tab"
+            className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition-colors ${
+              isLightTheme
+                ? 'border-slate-200 text-slate-600 hover:border-teal-500 hover:bg-teal-50 hover:text-teal-700'
+                : 'border-[#2A2E39] text-slate-400 hover:border-teal-500/60 hover:bg-teal-500/15 hover:text-teal-300'
+            }`}
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
         </nav>
 
         {/* Zone 3: Primary Action Button */}
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setSearchOpen(true)}
+            onClick={() => {
+              setSearchMode('switch');
+              setSearchOpen(true);
+            }}
             className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-teal-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-teal-500"
           >
             <Search className="h-3.5 w-3.5" />
@@ -808,7 +1153,10 @@ export default function App() {
             <div className="flex flex-wrap items-center gap-4">
               <button
                 type="button"
-                onClick={() => setSearchOpen(true)}
+                onClick={() => {
+                  setSearchMode('switch');
+                  setSearchOpen(true);
+                }}
                 className={`flex items-center gap-2 rounded-md px-2 py-1 text-left transition-colors ${
                   isLightTheme ? 'hover:bg-slate-100' : 'hover:bg-[#1E222D]'
                 }`}
@@ -835,14 +1183,17 @@ export default function App() {
                   <span
                     className="text-base font-semibold transition-colors"
                     style={{
-                      color:
-                        liveQuoteOverride?.direction === 'up'
-                          ? chartSettings.upCandleColor
-                          : liveQuoteOverride?.direction === 'down'
-                          ? chartSettings.downCandleColor
-                          : isLightTheme
+                      color: replayActiveBar
+                        ? isLightTheme
                           ? '#0F172A'
-                          : '#FFFFFF',
+                          : '#FFFFFF'
+                        : liveQuoteOverride?.direction === 'up'
+                        ? uiUpColor
+                        : liveQuoteOverride?.direction === 'down'
+                        ? uiDownColor
+                        : isLightTheme
+                        ? '#0F172A'
+                        : '#FFFFFF',
                     }}
                   >
                     {formatMarketPrice(displayPrice, chartData.assetClass, chartData.symbol)}
@@ -850,9 +1201,7 @@ export default function App() {
                   <span
                     className="text-xs font-medium"
                     style={{
-                      color: isPositive
-                        ? chartSettings.upCandleColor
-                        : chartSettings.downCandleColor,
+                      color: isPositive ? uiUpColor : uiDownColor,
                     }}
                   >
                     {isPositive ? '+' : ''}
@@ -882,45 +1231,195 @@ export default function App() {
                 ))}
               </div>
 
-              {/* Chart Style */}
-              <div className={`hidden items-center rounded-md p-0.5 sm:flex ${segmentBg}`}>
-                {CHART_STYLES.map((style) => {
-                  const Icon = style.icon;
+              {/* Chart Style Dropdown */}
+              <div ref={chartStyleMenuRef} className="relative">
+                {(() => {
+                  const activeStyleObj =
+                    CHART_STYLES.find((s) => s.id === chartStyle) ?? CHART_STYLES[0];
+                  const ActiveStyleIcon = activeStyleObj.icon;
                   return (
                     <button
-                      key={style.id}
                       type="button"
-                      onClick={() => setChartStyle(style.id)}
-                      title={style.label}
-                      className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-medium transition-colors ${
-                        chartStyle === style.id ? activeTabClass : inactiveTabClass
+                      onClick={() => {
+                        setChartStyleMenuOpen((v) => !v);
+                        setIndicatorsMenuOpen(false);
+                      }}
+                      aria-haspopup="menu"
+                      aria-expanded={chartStyleMenuOpen}
+                      title="Chart Type (Candles, Bars, Area, Line)"
+                      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        chartStyleMenuOpen ? activeAccentBtn : borderBtnIdle
                       }`}
                     >
-                      <Icon className="h-3.5 w-3.5" />
-                      <span className="hidden xl:inline">{style.label}</span>
+                      <ActiveStyleIcon className="h-3.5 w-3.5" />
+                      <span>{activeStyleObj.label}</span>
+                      <ChevronDown className="h-3 w-3 opacity-70" />
                     </button>
                   );
-                })}
+                })()}
+
+                {chartStyleMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Chart Type"
+                    className={`absolute top-full left-0 z-40 mt-1.5 w-40 rounded-lg border p-1 shadow-xl backdrop-blur-sm ${
+                      isLightTheme
+                        ? 'border-slate-200 bg-white text-slate-800'
+                        : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+                    }`}
+                  >
+                    {CHART_STYLES.map((style) => {
+                      const Icon = style.icon;
+                      const selected = chartStyle === style.id;
+                      return (
+                        <button
+                          key={style.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            setChartStyle(style.id);
+                            setChartStyleMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                            selected
+                              ? isLightTheme
+                                ? 'bg-teal-50 text-teal-700'
+                                : 'bg-teal-500/15 text-teal-300'
+                              : isLightTheme
+                              ? 'text-slate-700 hover:bg-slate-100'
+                              : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <Icon className="h-3.5 w-3.5" />
+                            <span>{style.label}</span>
+                          </span>
+                          {selected && <Check className="h-3.5 w-3.5 text-teal-500" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
-              {/* Indicators */}
-              <div className="flex items-center gap-1">
-                {INDICATORS.map((ind) => {
-                  const active = activeIndicators.includes(ind.id);
-                  return (
-                    <button
-                      key={ind.id}
-                      type="button"
-                      onClick={() => toggleIndicator(ind.id)}
-                      className={`whitespace-nowrap rounded border px-2 py-1 text-[11px] font-medium transition-colors ${
-                        active ? activeAccentBtn : borderBtnIdle
+              {/* Indicators Dropdown */}
+              <div ref={indicatorsMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIndicatorsMenuOpen((v) => !v);
+                    setChartStyleMenuOpen(false);
+                  }}
+                  aria-haspopup="menu"
+                  aria-expanded={indicatorsMenuOpen}
+                  title="Select Chart Indicators"
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    activeIndicators.length > 0 || indicatorsMenuOpen
+                      ? activeAccentBtn
+                      : borderBtnIdle
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>
+                    Indicators
+                    {activeIndicators.length > 0 ? ` (${activeIndicators.length})` : ''}
+                  </span>
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                </button>
+
+                {indicatorsMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Chart Indicators"
+                    className={`absolute top-full left-0 z-40 mt-1.5 w-56 rounded-lg border p-1.5 shadow-xl backdrop-blur-sm ${
+                      isLightTheme
+                        ? 'border-slate-200 bg-white text-slate-800'
+                        : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+                    }`}
+                  >
+                    <div
+                      className={`mb-1 flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider ${
+                        isLightTheme ? 'text-slate-400' : 'text-slate-500'
                       }`}
                     >
-                      {ind.label}
-                    </button>
-                  );
-                })}
+                      <span>Indicators</span>
+                      {activeIndicators.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveIndicators([])}
+                          className="text-[10px] font-medium normal-case text-teal-500 hover:text-teal-400"
+                        >
+                          Clear all
+                        </button>
+                      )}
+                    </div>
+                    {INDICATORS.map((ind) => {
+                      const active = activeIndicators.includes(ind.id);
+                      return (
+                        <button
+                          key={ind.id}
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={active}
+                          onClick={() => toggleIndicator(ind.id)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                            active
+                              ? isLightTheme
+                                ? 'bg-teal-50 text-teal-700'
+                                : 'bg-teal-500/15 text-teal-300'
+                              : isLightTheme
+                              ? 'text-slate-700 hover:bg-slate-100'
+                              : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
+                          }`}
+                        >
+                          <span>{ind.fullLabel}</span>
+                          <span
+                            className={`flex h-4 w-4 items-center justify-center rounded border ${
+                              active
+                                ? 'border-teal-500 bg-teal-600 text-white'
+                                : isLightTheme
+                                ? 'border-slate-300 bg-white'
+                                : 'border-[#333947] bg-[#0F131A]'
+                            }`}
+                          >
+                            {active && <Check className="h-3 w-3" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
+
+              {/* Bar Replay Toggle (beside Indicators) */}
+              <button
+                type="button"
+                disabled={totalCandles < 3}
+                onClick={() => {
+                  setChartStyleMenuOpen(false);
+                  setIndicatorsMenuOpen(false);
+                  if (replayPhase === 'off') {
+                    setActiveTool('cursor');
+                    setSelectedDrawingId(null);
+                    setReplayPhase('selecting');
+                  } else {
+                    setReplayPhase('off');
+                    setReplayCutoffIndex(null);
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  isReplayActive ? activeAccentBtn : borderBtnIdle
+                }`}
+                title={
+                  isReplayActive
+                    ? 'Exit Bar Replay and return to live market'
+                    : 'Bar Replay: Rewind chart to any historical candle and play bar-by-bar'
+                }
+              >
+                <Rewind className="h-3.5 w-3.5" />
+                <span>Replay</span>
+              </button>
 
               {/* Live Tick Stream Toggle */}
               <button
@@ -939,19 +1438,61 @@ export default function App() {
                 {liveStreaming ? 'Live Ticks' : 'Paused'}
               </button>
 
-              <button
-                type="button"
-                onClick={() => setLayoutsOpen((v) => !v)}
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                  layoutsOpen ? activeAccentBtn : borderBtnIdle
-                }`}
-                title="Save layout and inspect previous drawings"
-              >
-                <Layers className="h-3.5 w-3.5" />
-                <span>
-                  Save Layout{savedLayouts.length > 0 ? ` (${savedLayouts.length})` : ''}
-                </span>
-              </button>
+              {/* Layout Button (displays active layout name) + Direct Save Changes button */}
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setLayoutsOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    layoutsOpen || activeLayout ? activeAccentBtn : borderBtnIdle
+                  }`}
+                  title={
+                    activeLayout
+                      ? `Active layout: ${activeLayout.name} (click to manage layouts & drawings)`
+                      : 'Save layout and inspect previous drawings'
+                  }
+                >
+                  <Layers className="h-3.5 w-3.5 shrink-0" />
+                  <span className="max-w-[130px] truncate">
+                    {activeLayout
+                      ? activeLayout.name
+                      : `Save Layout${savedLayouts.length > 0 ? ` (${savedLayouts.length})` : ''}`}
+                  </span>
+                  {activeLayout && hasUnsavedChanges && (
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400"
+                      title="Unsaved changes"
+                    />
+                  )}
+                </button>
+
+                {activeLayout && (
+                  <button
+                    type="button"
+                    onClick={() => handleUpdateLayout(activeLayout.id)}
+                    title={`Save changes to "${activeLayout.name}"`}
+                    className={`inline-flex items-center gap-1 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      layoutSaveFeedback
+                        ? 'border-emerald-500 bg-emerald-600 text-white'
+                        : hasUnsavedChanges
+                        ? 'border-teal-500 bg-teal-600 text-white hover:bg-teal-500'
+                        : borderBtnIdle
+                    }`}
+                  >
+                    {layoutSaveFeedback ? (
+                      <>
+                        <Check className="h-3 w-3" />
+                        <span>Saved</span>
+                      </>
+                    ) : (
+                      <>
+                        <Save className="h-3 w-3" />
+                        <span>Save Changes</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
 
               <button
                 type="button"
@@ -997,6 +1538,205 @@ export default function App() {
             </div>
           </div>
 
+          {/* Bar Replay Control Strip */}
+          {isReplayActive && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-3 border-b px-4 py-1.5 text-xs ${chromeBg}`}
+            >
+              {replayPhase === 'selecting' ? (
+                <>
+                  <div className="flex items-center gap-2">
+                    <Scissors className="h-3.5 w-3.5 text-teal-500" />
+                    <span className="font-medium">Bar Replay</span>
+                    <span className="text-slate-500">·</span>
+                    <span className={isLightTheme ? 'text-slate-600' : 'text-slate-300'}>
+                      Click any candle on the chart to cut history and start playback
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={totalCandles < 3}
+                      onClick={() => {
+                        const idx = Math.max(1, totalCandles - 50);
+                        setReplayCutoffIndex(idx);
+                        setReplayPhase('paused');
+                      }}
+                      className={`whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${borderBtnIdle}`}
+                    >
+                      Last 50 Bars
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (replayCutoffIndex !== null) {
+                          setReplayPhase('paused');
+                        } else {
+                          setReplayPhase('off');
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${borderBtnIdle}`}
+                    >
+                      <X className="h-3 w-3" />
+                      Cancel
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReplayPhase('selecting');
+                        setActiveTool('cursor');
+                      }}
+                      title="Pick a different candle on the chart"
+                      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${borderBtnIdle}`}
+                    >
+                      <Scissors className="h-3.5 w-3.5 text-teal-500" />
+                      <span>Select Bar</span>
+                    </button>
+
+                    <div className={`flex items-center rounded-md p-0.5 ${segmentBg}`}>
+                      <button
+                        type="button"
+                        disabled={(replayCutoffIndex ?? 1) <= 1}
+                        onClick={() => {
+                          setReplayPhase('paused');
+                          setReplayCutoffIndex((prev) => Math.max(1, (prev ?? totalCandles - 1) - 1));
+                        }}
+                        title="Step back 1 bar"
+                        aria-label="Step back 1 bar"
+                        className={`rounded p-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${inactiveTabClass}`}
+                      >
+                        <SkipBack className="h-3.5 w-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (replayPhase === 'playing') {
+                            setReplayPhase('paused');
+                          } else {
+                            if ((replayCutoffIndex ?? totalCandles - 1) >= totalCandles - 1) {
+                              setReplayCutoffIndex(Math.max(1, totalCandles - 50));
+                            }
+                            setReplayPhase('playing');
+                          }
+                        }}
+                        title={replayPhase === 'playing' ? 'Pause replay' : 'Play bar replay'}
+                        aria-label={replayPhase === 'playing' ? 'Pause replay' : 'Play bar replay'}
+                        className="mx-0.5 inline-flex items-center gap-1 whitespace-nowrap rounded bg-teal-600 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-teal-500"
+                      >
+                        {replayPhase === 'playing' ? (
+                          <>
+                            <Pause className="h-3 w-3" />
+                            <span>Pause</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="h-3 w-3" />
+                            <span>Play</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={(replayCutoffIndex ?? totalCandles - 1) >= totalCandles - 1}
+                        onClick={() => {
+                          setReplayPhase('paused');
+                          setReplayCutoffIndex((prev) =>
+                            Math.min(totalCandles - 1, (prev ?? totalCandles - 1) + 1)
+                          );
+                        }}
+                        title="Step forward 1 bar"
+                        aria-label="Step forward 1 bar"
+                        className={`rounded p-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${inactiveTabClass}`}
+                      >
+                        <SkipForward className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    {/* Playback Speed */}
+                    <div className={`flex items-center rounded-md p-0.5 ${segmentBg}`}>
+                      {[
+                        { label: '0.5x', ms: 1600 },
+                        { label: '1x', ms: 800 },
+                        { label: '2x', ms: 400 },
+                        { label: '5x', ms: 180 },
+                      ].map((spd) => (
+                        <button
+                          key={spd.label}
+                          type="button"
+                          onClick={() => setReplaySpeedMs(spd.ms)}
+                          className={`whitespace-nowrap rounded px-2 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                            replaySpeedMs === spd.ms ? activeTabClass : inactiveTabClass
+                          }`}
+                        >
+                          {spd.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex min-w-0 flex-1 items-center justify-end gap-3">
+                    <input
+                      type="range"
+                      min={1}
+                      max={Math.max(1, totalCandles - 1)}
+                      value={replayCutoffIndex ?? Math.max(1, totalCandles - 1)}
+                      onChange={(e) => {
+                        setReplayPhase('paused');
+                        setReplayCutoffIndex(Number(e.target.value));
+                      }}
+                      aria-label="Replay bar position"
+                      className="h-1.5 w-36 cursor-pointer accent-teal-500 sm:w-52"
+                    />
+                    {(() => {
+                      const idx = replayCutoffIndex ?? Math.max(0, totalCandles - 1);
+                      const curBar = chartData?.candles[idx];
+                      const tzOpt = getTimezoneOption(chartSettings.timezone);
+                      const timeStr = curBar
+                        ? new Intl.DateTimeFormat('en-GB', {
+                            timeZone: tzOpt.id,
+                            day: '2-digit',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hourCycle: 'h23',
+                          }).format(new Date(curBar.time * 1000))
+                        : '';
+                      return (
+                        <span
+                          className={`whitespace-nowrap font-mono text-[11px] tabular-nums ${
+                            isLightTheme ? 'text-slate-600' : 'text-slate-300'
+                          }`}
+                        >
+                          Bar {idx + 1} / {totalCandles}
+                          {timeStr ? ` · ${timeStr} ${tzOpt.shortLabel}` : ''}
+                        </span>
+                      );
+                    })()}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReplayPhase('off');
+                        setReplayCutoffIndex(null);
+                      }}
+                      title="Exit Bar Replay and restore live chart"
+                      className={`inline-flex items-center gap-1 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${borderBtnIdle}`}
+                    >
+                      <X className="h-3 w-3" />
+                      <span>Exit</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {/* Chart Viewport with Left Drawing Toolbar */}
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
             <DrawingToolbar
@@ -1019,12 +1759,15 @@ export default function App() {
             />
             <div className="relative min-w-0 flex-1">
               {chartError && !chartData ? (
-                <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-                  <p className="text-sm font-medium text-red-500">{chartError}</p>
+                <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
+                  <p className={`text-sm font-semibold ${isLightTheme ? 'text-slate-800' : 'text-slate-100'}`}>
+                    No data available in free chart
+                  </p>
+                  <p className="max-w-md text-xs text-red-500">{chartError}</p>
                   <button
                     type="button"
                     onClick={() => fetchActiveChart(false)}
-                    className={`mt-3 rounded-lg border px-4 py-2 text-xs font-medium ${borderBtnIdle}`}
+                    className={`mt-2 rounded-lg border px-4 py-2 text-xs font-medium ${borderBtnIdle}`}
                   >
                     Retry Live Feed
                   </button>
@@ -1053,17 +1796,31 @@ export default function App() {
                   onAddDrawing={handleAddDrawing}
                   onUpdateDrawing={handleUpdateDrawing}
                   onDeleteSelectedDrawing={handleDeleteSelectedDrawing}
-                  latestTick={latestTick}
-                  liveStreaming={liveStreaming}
+                  latestTick={isReplayActive ? null : latestTick}
+                  liveStreaming={isReplayActive ? false : liveStreaming}
                   loading={chartLoading}
                   onAddPriceLevel={handleAddPriceLevel}
+                  onRemovePriceLevel={handleRemovePriceLevel}
+                  onClearPriceLevels={handleClearPriceLevels}
                   onRequestSilentRefresh={handleRequestSilentRefresh}
                   focusDrawingRequest={focusDrawingRequest}
+                  isReplayMode={isReplayCutActive}
+                  replaySelecting={replayPhase === 'selecting'}
+                  replayCutoffIndex={isReplayCutActive ? replayCutoffIndex : null}
+                  onSelectReplayCutoff={(idx) => {
+                    setReplayCutoffIndex(idx);
+                    setReplayPhase('paused');
+                  }}
+                  onCancelReplaySelect={() => {
+                    setReplayPhase(replayCutoffIndex !== null ? 'paused' : 'off');
+                  }}
                 />
               )}
 
               <SavedLayoutsDrawer
                 isOpen={layoutsOpen}
+                activeLayoutId={activeLayout?.id ?? null}
+                hasUnsavedChanges={hasUnsavedChanges}
                 activeSymbol={activeDisplaySymbol}
                 displaySymbol={chartData?.displaySymbol ?? activeSymbol}
                 assetClass={chartData?.assetClass ?? 'commodity'}
@@ -1079,8 +1836,11 @@ export default function App() {
                 onLoadLayout={handleLoadLayout}
                 onUpdateLayout={handleUpdateLayout}
                 onDeleteLayout={handleDeleteLayout}
+                onDetachActiveLayout={() => setActiveLayoutId(null)}
                 onSelectAndFocusDrawing={handleSelectAndFocusDrawing}
                 onDeleteDrawing={handleDeleteDrawingById}
+                onRemovePriceLevel={handleRemovePriceLevel}
+                onClearPriceLevels={handleClearPriceLevels}
               />
             </div>
           </div>
@@ -1095,8 +1855,8 @@ export default function App() {
               activeChart={chartData}
               priceLevels={priceLevels}
               isLightTheme={isLightTheme}
-              upColor={chartSettings.upCandleColor}
-              downColor={chartSettings.downCandleColor}
+              upColor={uiUpColor}
+              downColor={uiDownColor}
               onSelectSymbol={(sym) => setActiveSymbol(sym)}
               onRemoveFromWatchlist={handleRemoveFromWatchlist}
               onOpenSearch={() => setSearchOpen(true)}
@@ -1118,8 +1878,8 @@ export default function App() {
                 activeChart={chartData}
                 priceLevels={priceLevels}
                 isLightTheme={isLightTheme}
-                upColor={chartSettings.upCandleColor}
-                downColor={chartSettings.downCandleColor}
+                upColor={uiUpColor}
+                downColor={uiDownColor}
                 onSelectSymbol={(sym) => {
                   setActiveSymbol(sym);
                   setWatchlistOpen(false);
@@ -1143,9 +1903,19 @@ export default function App() {
       <SymbolSearchModal
         isOpen={searchOpen}
         isLightTheme={isLightTheme}
-        onClose={() => setSearchOpen(false)}
+        mode={searchMode}
+        onClose={() => {
+          setSearchOpen(false);
+          setSearchMode('switch');
+        }}
         watchlistSymbols={watchlist}
-        onSelectSymbol={(sym) => setActiveSymbol(sym)}
+        onSelectSymbol={(sym, displayLabel) => {
+          if (searchMode === 'add-tab') {
+            handleAddAssetTab(sym, displayLabel);
+          } else {
+            setActiveSymbol(sym);
+          }
+        }}
         onAddToWatchlist={handleAddToWatchlist}
       />
 

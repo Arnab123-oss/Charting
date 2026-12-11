@@ -20,6 +20,7 @@ type SettingsTab = 'layout' | 'candles' | 'timezone';
 
 const BG_SWATCHES = ['#0F131A', '#070B12', '#131722', '#18181B', '#FFFFFF', '#F8FAFC'];
 const GRID_SWATCHES = ['#1A202C', '#141D2E', '#262B38', '#E2E8F0', '#EEF2F6', '#CBD5E1'];
+const LEGEND_TEXT_SWATCHES = ['#FFFFFF', '#CBD5E1', '#26A69A', '#F59E0B', '#0F172A'];
 
 function formatLiveClockInTz(tz: string, nowMs: number): string {
   try {
@@ -77,20 +78,34 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
       gridColor: preset.gridColor,
       axisTextColor: preset.axisTextColor,
       crosshairColor: preset.crosshairColor,
+      legendTextColor: preset.legendTextColor,
       upCandleColor: preset.upCandleColor,
       downCandleColor: preset.downCandleColor,
+      borderUpColor: preset.borderUpColor,
+      borderDownColor: preset.borderDownColor,
       wickUpColor: preset.wickUpColor,
       wickDownColor: preset.wickDownColor,
     });
   };
 
-  const applyCandlePreset = (up: string, down: string) => {
+  const applyCandlePreset = (
+    up: string,
+    down: string,
+    opts?: {
+      borderUp?: string;
+      borderDown?: string;
+      wickUp?: string;
+      wickDown?: string;
+    }
+  ) => {
     onChange({
       ...settings,
       upCandleColor: up,
       downCandleColor: down,
-      wickUpColor: up,
-      wickDownColor: down,
+      borderUpColor: opts?.borderUp ?? up,
+      borderDownColor: opts?.borderDown ?? down,
+      wickUpColor: opts?.wickUp ?? up,
+      wickDownColor: opts?.wickDown ?? down,
     });
   };
 
@@ -186,8 +201,8 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
                   <p className={`mt-0.5 text-[11px] ${subText}`}>
                     Switch workspace surface and default chart colors
                   </p>
-                  <div className="mt-3 grid grid-cols-3 gap-2.5">
-                    {(['dark', 'midnight', 'light'] as LayoutThemeId[]).map((id) => {
+                  <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    {(['dark', 'midnight', 'light', 'monochrome'] as LayoutThemeId[]).map((id) => {
                       const preset = LAYOUT_THEME_PRESETS[id];
                       const active = settings.theme === id;
                       return (
@@ -213,15 +228,24 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
                             <div className="flex items-end gap-1">
                               <span
                                 className="h-3 w-1.5 rounded-[1px]"
-                                style={{ backgroundColor: preset.upCandleColor }}
+                                style={{
+                                  backgroundColor: preset.upCandleColor,
+                                  border: `1px solid ${preset.borderUpColor}`,
+                                }}
                               />
                               <span
                                 className="h-5 w-1.5 rounded-[1px]"
-                                style={{ backgroundColor: preset.upCandleColor }}
+                                style={{
+                                  backgroundColor: preset.upCandleColor,
+                                  border: `1px solid ${preset.borderUpColor}`,
+                                }}
                               />
                               <span
                                 className="h-2.5 w-1.5 rounded-[1px]"
-                                style={{ backgroundColor: preset.downCandleColor }}
+                                style={{
+                                  backgroundColor: preset.downCandleColor,
+                                  border: `1px solid ${preset.borderDownColor}`,
+                                }}
                               />
                             </div>
                             <span
@@ -367,6 +391,70 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
                         </label>
                       </div>
                     </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-medium">OHLC Bar Text Color</div>
+                        <div className={`text-[11px] ${subText}`}>
+                          Symbol, OHLC values, volume &amp; bid/ask bar
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {LEGEND_TEXT_SWATCHES.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => onChange({ ...settings, legendTextColor: hex })}
+                            title={hex}
+                            aria-label={`OHLC bar text color ${hex}`}
+                            className={`h-5 w-5 rounded border ${
+                              settings.legendTextColor.toUpperCase() === hex
+                                ? 'ring-2 ring-teal-500'
+                                : 'border-slate-500/40'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                        <input
+                          type="color"
+                          value={settings.legendTextColor}
+                          onChange={(e) =>
+                            onChange({ ...settings, legendTextColor: e.target.value })
+                          }
+                          aria-label="Custom OHLC bar text color"
+                          className="h-6 w-8 cursor-pointer rounded border border-[#2A2E39] bg-transparent p-0"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-medium">Color OHLC by Candle</div>
+                        <div className={`text-[11px] ${subText}`}>
+                          Use bullish/bearish candle colors instead of fixed text color
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.legendUseCandleColors}
+                        onClick={() =>
+                          onChange({
+                            ...settings,
+                            legendUseCandleColors: !settings.legendUseCandleColors,
+                          })
+                        }
+                        className={`relative h-5 w-9 rounded-full transition-colors ${
+                          settings.legendUseCandleColors ? 'bg-teal-600' : 'bg-slate-600'
+                        }`}
+                      >
+                        <span
+                          className={`block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                            settings.legendUseCandleColors ? 'translate-x-4.5' : 'translate-x-1'
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
                 </div>
               </>
@@ -385,7 +473,14 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
                         <button
                           key={p.id}
                           type="button"
-                          onClick={() => applyCandlePreset(p.up, p.down)}
+                          onClick={() =>
+                            applyCandlePreset(p.up, p.down, {
+                              borderUp: p.borderUp,
+                              borderDown: p.borderDown,
+                              wickUp: p.wickUp,
+                              wickDown: p.wickDown,
+                            })
+                          }
                           className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                             active
                               ? 'border-teal-500 bg-teal-500/15 text-teal-400'
@@ -397,11 +492,17 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
                           <span className="flex items-center gap-0.5">
                             <span
                               className="h-3 w-1.5 rounded-[1px]"
-                              style={{ backgroundColor: p.up }}
+                              style={{
+                                backgroundColor: p.up,
+                                border: p.borderUp ? `1px solid ${p.borderUp}` : undefined,
+                              }}
                             />
                             <span
                               className="h-3 w-1.5 rounded-[1px]"
-                              style={{ backgroundColor: p.down }}
+                              style={{
+                                backgroundColor: p.down,
+                                border: p.borderDown ? `1px solid ${p.borderDown}` : undefined,
+                              }}
                             />
                           </span>
                           <span>{p.label}</span>
@@ -412,7 +513,9 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
                 </div>
 
                 <div className={`border-t pt-4 ${borderMuted}`}>
-                  <h3 className="font-display text-xs font-semibold">Custom Candle & Wick Colors</h3>
+                  <h3 className="font-display text-xs font-semibold">
+                    Custom Body, Border &amp; Wick Colors
+                  </h3>
                   <div className={`mt-3 grid grid-cols-1 gap-3 rounded-lg border p-3.5 sm:grid-cols-2 ${cardSurface}`}>
                     <label className="flex items-center justify-between gap-2 text-xs">
                       <span>Bullish (Up) Body</span>
@@ -441,6 +544,38 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
                             onChange({ ...settings, downCandleColor: e.target.value })
                           }
                           aria-label="Bearish candle body color"
+                          className="h-6 w-8 cursor-pointer rounded border border-[#2A2E39] bg-transparent p-0"
+                        />
+                      </div>
+                    </label>
+
+                    <label className="flex items-center justify-between gap-2 text-xs">
+                      <span>Bullish Border</span>
+                      <div className="flex items-center gap-2 font-mono text-[11px]">
+                        <span className={subText}>{settings.borderUpColor.toUpperCase()}</span>
+                        <input
+                          type="color"
+                          value={settings.borderUpColor}
+                          onChange={(e) =>
+                            onChange({ ...settings, borderUpColor: e.target.value })
+                          }
+                          aria-label="Bullish candle border color"
+                          className="h-6 w-8 cursor-pointer rounded border border-[#2A2E39] bg-transparent p-0"
+                        />
+                      </div>
+                    </label>
+
+                    <label className="flex items-center justify-between gap-2 text-xs">
+                      <span>Bearish Border</span>
+                      <div className="flex items-center gap-2 font-mono text-[11px]">
+                        <span className={subText}>{settings.borderDownColor.toUpperCase()}</span>
+                        <input
+                          type="color"
+                          value={settings.borderDownColor}
+                          onChange={(e) =>
+                            onChange({ ...settings, borderDownColor: e.target.value })
+                          }
+                          aria-label="Bearish candle border color"
                           className="h-6 w-8 cursor-pointer rounded border border-[#2A2E39] bg-transparent p-0"
                         />
                       </div>
@@ -481,6 +616,30 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
                 </div>
 
                 <div className={`space-y-3 border-t pt-4 ${borderMuted}`}>
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-xs font-medium">Show Candle Borders</div>
+                      <div className={`text-[11px] ${subText}`}>
+                        Outline candle bodies with border colors
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={settings.showBorders}
+                      onClick={() => onChange({ ...settings, showBorders: !settings.showBorders })}
+                      className={`relative h-5 w-9 rounded-full transition-colors ${
+                        settings.showBorders ? 'bg-teal-600' : 'bg-slate-600'
+                      }`}
+                    >
+                      <span
+                        className={`block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                          settings.showBorders ? 'translate-x-4.5' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
                   <div className="flex items-center justify-between">
                     <div>
                       <div className="text-xs font-medium">Show Candle Wicks</div>

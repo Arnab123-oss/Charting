@@ -19,7 +19,7 @@ import {
   Time,
   UTCTimestamp,
 } from 'lightweight-charts';
-import { Copy, Edit3, Trash2 } from 'lucide-react';
+import { AlertCircle, Check, Copy, Edit3, Info, Loader2, Palette, Trash2, X } from 'lucide-react';
 import {
   AssetClass,
   ChartDrawing,
@@ -93,8 +93,15 @@ interface TradingChartProps {
   loading: boolean;
   settings: ChartSettings;
   onAddPriceLevel: (price: number) => void;
+  onRemovePriceLevel?: (id: string) => void;
+  onClearPriceLevels?: () => void;
   onRequestSilentRefresh?: () => void;
   focusDrawingRequest?: { id: string; nonce: number } | null;
+  isReplayMode?: boolean;
+  replaySelecting?: boolean;
+  replayCutoffIndex?: number | null;
+  onSelectReplayCutoff?: (index: number) => void;
+  onCancelReplaySelect?: () => void;
 }
 
 interface CrosshairReadout {
@@ -111,7 +118,23 @@ interface CrosshairReadout {
   pocPrice: number;
 }
 
-const QUICK_EDIT_COLORS = ['#26A69A', '#2563EB', '#F59E0B', '#EF5350', '#E2E8F0'];
+const EDIT_PALETTE_COLORS: { hex: string; name: string }[] = [
+  { hex: '#26A69A', name: 'Teal' },
+  { hex: '#10B981', name: 'Emerald' },
+  { hex: '#38BDF8', name: 'Sky Blue' },
+  { hex: '#2563EB', name: 'Royal Blue' },
+  { hex: '#8B5CF6', name: 'Violet' },
+  { hex: '#F59E0B', name: 'Amber' },
+  { hex: '#F97316', name: 'Orange' },
+  { hex: '#EF5350', name: 'Coral Red' },
+  { hex: '#EC4899', name: 'Pink' },
+  { hex: '#EAB308', name: 'Gold' },
+  { hex: '#FFFFFF', name: 'White' },
+  { hex: '#E2E8F0', name: 'Light Slate' },
+  { hex: '#94A3B8', name: 'Steel Gray' },
+  { hex: '#334155', name: 'Charcoal' },
+  { hex: '#000000', name: 'Black' },
+];
 
 function toDateFromChartTime(time: Time): Date | null {
   if (typeof time === 'number') return new Date(time * 1000);
@@ -127,6 +150,42 @@ function cloneDrawing(d: ChartDrawing): ChartDrawing {
     ...d,
     points: d.points.map((p) => ({ ...p })),
   };
+}
+
+function parseHexRgb(hex: string): { r: number; g: number; b: number } | null {
+  const clean = hex.trim().replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((ch) => ch + ch)
+          .join('')
+      : clean;
+  if (full.length !== 6) return null;
+  const r = Number.parseInt(full.slice(0, 2), 16);
+  const g = Number.parseInt(full.slice(2, 4), 16);
+  const b = Number.parseInt(full.slice(4, 6), 16);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+  return { r, g, b };
+}
+
+function getColorLuminance(hex: string): number {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return 0;
+  return (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
+}
+
+function getContrastingPriceLineColor(
+  candleColor: string,
+  borderColor: string,
+  chartBgColor: string
+): string {
+  const bgLum = getColorLuminance(chartBgColor);
+  const cLum = getColorLuminance(candleColor);
+  if (Math.abs(cLum - bgLum) >= 0.25) return candleColor;
+  const bLum = getColorLuminance(borderColor);
+  if (Math.abs(bLum - bgLum) >= 0.25) return borderColor;
+  return bgLum > 0.55 ? '#0F172A' : '#E2E8F0';
 }
 
 function buildReadout(c: OhlcvCandle): CrosshairReadout {
@@ -175,8 +234,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   loading,
   settings,
   onAddPriceLevel,
+  onRemovePriceLevel,
+  onClearPriceLevels,
   onRequestSilentRefresh,
   focusDrawingRequest,
+  isReplayMode = false,
+  replaySelecting = false,
+  replayCutoffIndex = null,
+  onSelectReplayCutoff,
+  onCancelReplaySelect,
 }) => {
   const isLightTheme = settings.theme === 'light';
   const timeFmts = useMemo(() => createChartTimeFormatters(settings.timezone), [settings.timezone]);
@@ -224,6 +290,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const selectedDrawingIdRef = useRef(selectedDrawingId);
   const onRequestSilentRefreshRef = useRef(onRequestSilentRefresh);
   const lastAppliedBatchNonceRef = useRef(0);
+  const isReplayModeRef = useRef(isReplayMode);
+  const replayCutoffIndexRef = useRef<number | null>(replayCutoffIndex);
+  const prevReplayCutoffRef = useRef<number | null>(replayCutoffIndex);
 
   hasMoreHistoryRef.current = hasMoreHistory;
   loadingMoreHistoryRef.current = loadingMoreHistory;
@@ -233,8 +302,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   onRequestSilentRefreshRef.current = onRequestSilentRefresh;
   drawingsRef.current = drawings;
   selectedDrawingIdRef.current = selectedDrawingId;
+  isReplayModeRef.current = isReplayMode;
+  replayCutoffIndexRef.current = replayCutoffIndex;
 
   const [oldestLoadedTime, setOldestLoadedTime] = useState<number | null>(null);
+  const [replayHoverIndex, setReplayHoverIndex] = useState<number | null>(null);
 
   const [hoveredCandle, setHoveredCandle] = useState<CrosshairReadout | null>(null);
   const [liveReadout, setLiveReadout] = useState<CrosshairReadout | null>(null);
@@ -245,6 +317,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const [priceTagY, setPriceTagY] = useState<number | null>(null);
   const [tickPulse, setTickPulse] = useState<'up' | 'down' | null>(null);
   const [isScrolledLeft, setIsScrolledLeft] = useState(false);
+  const [isAtEarliestEdge, setIsAtEarliestEdge] = useState(false);
 
   // Drawing draft states
   const [draftPoints, setDraftPoints] = useState<DrawingPoint[]>([]);
@@ -257,6 +330,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     value: string;
     editingDrawingId?: string;
   } | null>(null);
+  const [editPaletteOpen, setEditPaletteOpen] = useState(false);
+  const editPaletteRef = useRef<HTMLDivElement>(null);
 
   const precision = useMemo(() => {
     const lastPrice = liveReadout?.close ?? candles[candles.length - 1]?.close ?? 100;
@@ -444,7 +519,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           conv,
           assetClass,
           symbol,
-          isLightTheme
+          settings.chartBgColor
         );
       }
     }
@@ -512,6 +587,36 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
 
+    if (replaySelecting && replayHoverIndex !== null && candles[replayHoverIndex]) {
+      const cutX = conv.timeToX(candles[replayHoverIndex].time);
+      if (cutX !== null) {
+        ctx.save();
+        ctx.fillStyle = isLightTheme
+          ? 'rgba(100, 116, 139, 0.16)'
+          : 'rgba(11, 14, 20, 0.56)';
+        ctx.fillRect(Math.max(0, cutX), 0, Math.max(0, conv.plotW - cutX), conv.plotH);
+
+        ctx.strokeStyle = '#14B8A6';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(cutX, 0);
+        ctx.lineTo(cutX, conv.plotH);
+        ctx.stroke();
+
+        ctx.setLineDash([]);
+        const label = 'Replay Cut';
+        ctx.font = '600 10px Plus Jakarta Sans, DM Sans, sans-serif';
+        const tw = ctx.measureText(label).width + 12;
+        const bx = Math.max(6, Math.min(cutX - tw / 2, conv.plotW - tw - 6));
+        ctx.fillStyle = '#0D9488';
+        ctx.fillRect(bx, 10, tw, 18);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillText(label, bx + 6, 22);
+        ctx.restore();
+      }
+    }
+
     ctx.restore();
   }, [
     drawings,
@@ -526,6 +631,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     assetClass,
     symbol,
     isLightTheme,
+    settings.chartBgColor,
+    replaySelecting,
+    replayHoverIndex,
+    candles,
   ]);
 
   const renderOverlayRef = useRef(renderOverlay);
@@ -583,7 +692,32 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     dragSessionRef.current = null;
     activeEditDrawingRef.current = null;
     hoveredDrawingIdRef.current = null;
+    setEditPaletteOpen(false);
   }, [activeTool, symbol]);
+
+  useEffect(() => {
+    if (!selectedDrawingId) setEditPaletteOpen(false);
+  }, [selectedDrawingId]);
+
+  useEffect(() => {
+    if (!editPaletteOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (editPaletteRef.current && !editPaletteRef.current.contains(e.target as Node)) {
+        setEditPaletteOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setEditPaletteOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [editPaletteOpen]);
 
   const finishMultiPointDraft = useCallback(() => {
     if (
@@ -685,13 +819,25 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     return () => window.clearInterval(timer);
   }, [interval]);
 
+  useEffect(() => {
+    if (!replaySelecting && replayHoverIndex !== null) {
+      setReplayHoverIndex(null);
+    }
+  }, [replaySelecting, replayHoverIndex]);
+
   // Build / rebuild chart ONLY when base candles, style, indicators, interval, or symbol change
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
-    const cloned = candles.map((c) => ({ ...c }));
+    const cutoff = replayCutoffIndexRef.current;
+    const sourceCandles =
+      cutoff !== null && cutoff >= 0 && cutoff < candles.length
+        ? candles.slice(0, cutoff + 1)
+        : candles;
+    const cloned = sourceCandles.map((c) => ({ ...c }));
     workingCandlesRef.current = cloned;
+    prevReplayCutoffRef.current = cutoff;
     lastAppliedBatchNonceRef.current = 0;
     setOldestLoadedTime(cloned[0]?.time ?? null);
 
@@ -721,7 +867,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     const curSettings = settingsRef.current;
     const curLight = curSettings.theme === 'light';
-    const borderCol = curLight ? '#E2E8F0' : '#1F2937';
+    const borderCol = curLight ? 'rgba(148, 163, 184, 0.25)' : 'rgba(148, 163, 184, 0.14)';
 
     const chart = createChart(el, {
       layout: {
@@ -823,6 +969,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     const isOrderflowEnabled = activeIndicators.includes('orderflow');
 
+    const initialLastUp = !last || last.close >= last.open;
+    const initialPriceLineColor = getContrastingPriceLineColor(
+      initialLastUp ? curSettings.upCandleColor : curSettings.downCandleColor,
+      initialLastUp ? curSettings.borderUpColor : curSettings.borderDownColor,
+      curSettings.chartBgColor
+    );
+
     let mainSeries: ISeriesApi<SeriesType>;
     if (chartStyle === 'candles') {
       mainSeries = chart.addSeries(CandlestickSeries, {
@@ -832,13 +985,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         downColor: isOrderflowEnabled
           ? hexToRgba(curSettings.downCandleColor, 0.3)
           : curSettings.downCandleColor,
-        borderVisible: false,
+        borderVisible: curSettings.showBorders,
+        borderUpColor: curSettings.borderUpColor,
+        borderDownColor: curSettings.borderDownColor,
         wickVisible: curSettings.showWicks,
         wickUpColor: curSettings.wickUpColor,
         wickDownColor: curSettings.wickDownColor,
         lastValueVisible: false,
         priceLineVisible: curSettings.showPriceLine,
-        priceLineColor: curSettings.upCandleColor,
+        priceLineColor: initialPriceLineColor,
         priceLineStyle: LineStyle.Dotted,
         priceFormat,
       });
@@ -857,7 +1012,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         downColor: curSettings.downCandleColor,
         lastValueVisible: false,
         priceLineVisible: curSettings.showPriceLine,
-        priceLineColor: curSettings.upCandleColor,
+        priceLineColor: initialPriceLineColor,
         priceLineStyle: LineStyle.Dotted,
         priceFormat,
       });
@@ -1064,8 +1219,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         chart.timeScale().fitContent();
       }
       prevMarketKeyRef.current = marketKey;
-      savedRangeRef.current = chart.timeScale().getVisibleLogicalRange();
+      const initRange = chart.timeScale().getVisibleLogicalRange();
+      savedRangeRef.current = initRange;
       setIsScrolledLeft(false);
+      setIsAtEarliestEdge(Boolean(initRange && initRange.from <= 15));
     } else if (cloned.length > 0) {
       if (justEnabledOrderflow) {
         const cur = savedRangeRef.current;
@@ -1078,6 +1235,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         }
       }
       chart.timeScale().setVisibleLogicalRange(savedRangeRef.current);
+      setIsAtEarliestEdge(Boolean(savedRangeRef.current && savedRangeRef.current.from <= 15));
     }
 
     chart.subscribeCrosshairMove((param) => {
@@ -1096,12 +1254,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const handleVisibleChange = (range: LogicalRange | null) => {
       if (range) {
         savedRangeRef.current = range;
-        if (range.from < 60 && hasMoreHistoryRef.current && !loadingMoreHistoryRef.current) {
+        setIsAtEarliestEdge(range.from <= 15);
+        if (
+          range.from < 60 &&
+          hasMoreHistoryRef.current &&
+          !loadingMoreHistoryRef.current &&
+          !isReplayModeRef.current
+        ) {
           const oldest = workingCandlesRef.current[0];
           if (oldest) {
             onLoadMoreHistoryRef.current(oldest.time);
           }
         }
+      } else {
+        setIsAtEarliestEdge(false);
       }
       setIsScrolledLeft(chart.timeScale().scrollPosition() < -2);
       requestAnimationFrame(() => {
@@ -1180,7 +1346,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const mainSeries = mainSeriesRef.current;
     if (!chart || !mainSeries) return;
 
-    const borderCol = isLightTheme ? '#E2E8F0' : '#1F2937';
+    const borderCol = isLightTheme ? 'rgba(148, 163, 184, 0.25)' : 'rgba(148, 163, 184, 0.14)';
     chart.applyOptions({
       layout: {
         background: { type: ColorType.Solid, color: settings.chartBgColor },
@@ -1235,6 +1401,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     });
 
     const isOrderflowEnabled = activeIndicators.includes('orderflow');
+    const liveList = workingCandlesRef.current;
+    const liveTail = liveList[liveList.length - 1];
+    const liveTailUp = !liveTail || liveTail.close >= liveTail.open;
+    const contrastingLineCol = getContrastingPriceLineColor(
+      liveTailUp ? settings.upCandleColor : settings.downCandleColor,
+      liveTailUp ? settings.borderUpColor : settings.borderDownColor,
+      settings.chartBgColor
+    );
+
     if (chartStyle === 'candles') {
       mainSeries.applyOptions({
         upColor: isOrderflowEnabled
@@ -1243,16 +1418,21 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         downColor: isOrderflowEnabled
           ? hexToRgba(settings.downCandleColor, 0.3)
           : settings.downCandleColor,
+        borderVisible: settings.showBorders,
+        borderUpColor: settings.borderUpColor,
+        borderDownColor: settings.borderDownColor,
         wickVisible: settings.showWicks,
         wickUpColor: settings.wickUpColor,
         wickDownColor: settings.wickDownColor,
         priceLineVisible: settings.showPriceLine,
+        priceLineColor: contrastingLineCol,
       });
     } else if (chartStyle === 'bars') {
       mainSeries.applyOptions({
         upColor: settings.upCandleColor,
         downColor: settings.downCandleColor,
         priceLineVisible: settings.showPriceLine,
+        priceLineColor: contrastingLineCol,
       });
     } else {
       mainSeries.applyOptions({
@@ -1412,9 +1592,159 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     });
   }, [olderCandlesBatch, symbol, interval, chartStyle, syncPriceTagCoordinate]);
 
+  // Keep earliest-edge banner state synced whenever history pagination or chart data updates
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) {
+      setIsAtEarliestEdge(false);
+      return;
+    }
+    const vr = chart.timeScale().getVisibleLogicalRange();
+    setIsAtEarliestEdge(Boolean(vr && vr.from <= 15));
+  }, [candles, olderCandlesBatch, hasMoreHistory, loadingMoreHistory, loading, symbol, interval]);
+
+  // Smoothly update chart series in-place during Bar Replay (no flicker or chart recreation)
+  useEffect(() => {
+    const nextCutoff = replayCutoffIndex ?? null;
+    if (prevReplayCutoffRef.current === nextCutoff) return;
+    const prevCutoff = prevReplayCutoffRef.current;
+    prevReplayCutoffRef.current = nextCutoff;
+
+    const chart = chartRef.current;
+    const mainSeries = mainSeriesRef.current;
+    if (!chart || !mainSeries || candles.length === 0) return;
+
+    const sliced = (
+      nextCutoff !== null && nextCutoff >= 0 && nextCutoff < candles.length
+        ? candles.slice(0, nextCutoff + 1)
+        : candles
+    ).map((c) => ({ ...c }));
+
+    workingCandlesRef.current = sliced;
+    const map = new Map<number, OhlcvCandle>();
+    for (const c of sliced) {
+      map.set(c.time, c);
+    }
+    candleByTimeRef.current = map;
+    setOldestLoadedTime(sliced[0]?.time ?? null);
+
+    if (chartStyle === 'candles' || chartStyle === 'bars') {
+      mainSeries.setData(
+        sliced.map((c) => ({
+          time: c.time as UTCTimestamp,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+        }))
+      );
+    } else {
+      mainSeries.setData(
+        sliced.map((c) => ({
+          time: c.time as UTCTimestamp,
+          value: c.close,
+        }))
+      );
+    }
+
+    if (volSeriesRef.current) {
+      volSeriesRef.current.setData(
+        sliced.map((c) => ({
+          time: c.time as UTCTimestamp,
+          value: c.volume,
+          color:
+            c.close >= c.open
+              ? hexToRgba(settingsRef.current.upCandleColor, 0.35)
+              : hexToRgba(settingsRef.current.downCandleColor, 0.35),
+        }))
+      );
+    }
+
+    if (emaSeriesRef.current) {
+      emaSeriesRef.current.setData(
+        computeEMA(sliced, 20).map((d) => ({ time: d.time as UTCTimestamp, value: d.value }))
+      );
+    }
+
+    if (smaSeriesRef.current) {
+      smaSeriesRef.current.setData(
+        computeSMA(sliced, 50).map((d) => ({ time: d.time as UTCTimestamp, value: d.value }))
+      );
+    }
+
+    if (bbUpperSeriesRef.current && bbLowerSeriesRef.current) {
+      const bb = computeBollingerBands(sliced, 20, 2);
+      bbUpperSeriesRef.current.setData(
+        bb.upper.map((d) => ({ time: d.time as UTCTimestamp, value: d.value }))
+      );
+      bbLowerSeriesRef.current.setData(
+        bb.lower.map((d) => ({ time: d.time as UTCTimestamp, value: d.value }))
+      );
+    }
+
+    if (rsiSeriesRef.current) {
+      rsiSeriesRef.current.setData(
+        computeRSI(sliced, 14).map((d) => ({ time: d.time as UTCTimestamp, value: d.value }))
+      );
+    }
+
+    const last = sliced[sliced.length - 1];
+    if (last) {
+      livePriceRef.current = last.close;
+      setLiveReadout(buildReadout(last));
+      const isUpBar = last.close >= last.open;
+      const activeColor = getContrastingPriceLineColor(
+        isUpBar ? settingsRef.current.upCandleColor : settingsRef.current.downCandleColor,
+        isUpBar ? settingsRef.current.borderUpColor : settingsRef.current.borderDownColor,
+        settingsRef.current.chartBgColor
+      );
+      if (chartStyle === 'candles' || chartStyle === 'bars') {
+        mainSeries.applyOptions({ priceLineColor: activeColor });
+      }
+    } else {
+      livePriceRef.current = null;
+      setLiveReadout(null);
+    }
+
+    const cur = chart.timeScale().getVisibleLogicalRange();
+    if (nextCutoff !== null) {
+      const span = cur ? Math.max(24, cur.to - cur.from) : 140;
+      if (prevCutoff !== null && nextCutoff === prevCutoff + 1 && cur) {
+        if (sliced.length - 1 > cur.to - 4) {
+          const shifted: LogicalRange = {
+            from: (cur.from + 1) as Logical,
+            to: (cur.to + 1) as Logical,
+          };
+          savedRangeRef.current = shifted;
+          chart.timeScale().setVisibleLogicalRange(shifted);
+        }
+      } else if (!cur || sliced.length - 1 < cur.from || sliced.length - 1 > cur.to - 2 || prevCutoff === null) {
+        const nextRange: LogicalRange = {
+          from: Math.max(0, sliced.length - Math.round(span * 0.78)) as Logical,
+          to: (sliced.length + Math.max(6, Math.round(span * 0.22))) as Logical,
+        };
+        savedRangeRef.current = nextRange;
+        chart.timeScale().setVisibleLogicalRange(nextRange);
+      }
+    } else if (prevCutoff !== null) {
+      const span = cur ? Math.max(24, cur.to - cur.from) : 180;
+      const nextRange: LogicalRange = {
+        from: Math.max(0, sliced.length - span) as Logical,
+        to: (sliced.length + (activeIndicators.includes('orderflow') ? 2 : 6)) as Logical,
+      };
+      savedRangeRef.current = nextRange;
+      chart.timeScale().setVisibleLogicalRange(nextRange);
+    }
+
+    requestAnimationFrame(() => {
+      syncPriceTagCoordinate();
+      renderOverlayRef.current();
+    });
+  }, [replayCutoffIndex, candles, chartStyle, activeIndicators, assetClass, symbol, syncPriceTagCoordinate]);
+
   // Apply every real-time tick in-place across the active timeframe without resetting zoom/pan
   useEffect(() => {
-    if (!latestTick) return;
+    if (!latestTick || isReplayModeRef.current) return;
     if (latestTick.symbol.toUpperCase() !== symbol.toUpperCase()) return;
 
     const mainSeries = mainSeriesRef.current;
@@ -1564,9 +1894,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     livePriceRef.current = activeCandle.close;
 
     const isCandleUp = activeCandle.close >= activeCandle.open;
-    const activeColor = isCandleUp
-      ? settingsRef.current.upCandleColor
-      : settingsRef.current.downCandleColor;
+    const activeColor = getContrastingPriceLineColor(
+      isCandleUp ? settingsRef.current.upCandleColor : settingsRef.current.downCandleColor,
+      isCandleUp ? settingsRef.current.borderUpColor : settingsRef.current.borderDownColor,
+      settingsRef.current.chartBgColor
+    );
     pushSeriesPoint(activeCandle);
     if (chartStyle === 'candles' || chartStyle === 'bars') {
       mainSeries.applyOptions({ priceLineColor: activeColor });
@@ -2109,6 +2441,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const mutedText = isLightTheme ? 'text-slate-500' : 'text-slate-400';
   const upCol = settings.upCandleColor;
   const downCol = settings.downCandleColor;
+  const legendPrimaryColor = settings.legendTextColor;
+  const legendLabelColor = hexToRgba(settings.legendTextColor, 0.68);
+  const ohlcValueColor = settings.legendUseCandleColors
+    ? isUp
+      ? upCol
+      : downCol
+    : legendPrimaryColor;
   const quickBtnClass = isLightTheme
     ? 'rounded border border-slate-200 bg-white/90 px-2 py-1 text-[11px] font-medium text-slate-700 shadow-xs transition-colors hover:border-teal-500/60 hover:text-slate-900'
     : 'rounded border border-[#2A2E39] bg-[#131722]/90 px-2 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white';
@@ -2126,83 +2465,101 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       >
         <div className="flex items-center gap-2">
           <span
-            className={`font-display text-xs font-semibold ${
-              isLightTheme ? 'text-slate-900' : 'text-slate-100'
-            }`}
+            className="font-display text-xs font-semibold"
+            style={{ color: legendPrimaryColor }}
           >
             {displaySymbol} · {interval}
           </span>
-          {liveStreaming && (
-            <span
-              className="inline-block h-1.5 w-1.5 rounded-full transition-transform"
-              style={{
-                backgroundColor:
-                  tickPulse === 'up'
-                    ? upCol
-                    : tickPulse === 'down'
-                    ? downCol
-                    : '#14B8A6',
-                transform: tickPulse ? 'scale(1.25)' : 'scale(1)',
-              }}
-            />
+          {isReplayMode ? (
+            <span className="font-mono text-[10px] font-semibold tracking-wider text-amber-400">
+              REPLAY
+            </span>
+          ) : (
+            liveStreaming && (
+              <span
+                className="inline-block h-1.5 w-1.5 rounded-full transition-transform"
+                style={{
+                  backgroundColor:
+                    tickPulse === 'up'
+                      ? upCol
+                      : tickPulse === 'down'
+                      ? downCol
+                      : '#14B8A6',
+                  transform: tickPulse ? 'scale(1.25)' : 'scale(1)',
+                }}
+              />
+            )
           )}
         </div>
 
         {readout && (
           <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums">
-            <span className={mutedText}>
+            <span style={{ color: legendLabelColor }}>
               O{' '}
-              <span style={{ color: isUp ? upCol : downCol }}>
+              <span style={{ color: ohlcValueColor }}>
                 {formatMarketPrice(readout.open, assetClass, symbol)}
               </span>
             </span>
-            <span className={mutedText}>
+            <span style={{ color: legendLabelColor }}>
               H{' '}
-              <span style={{ color: isUp ? upCol : downCol }}>
+              <span style={{ color: ohlcValueColor }}>
                 {formatMarketPrice(readout.high, assetClass, symbol)}
               </span>
             </span>
-            <span className={mutedText}>
+            <span style={{ color: legendLabelColor }}>
               L{' '}
-              <span style={{ color: isUp ? upCol : downCol }}>
+              <span style={{ color: ohlcValueColor }}>
                 {formatMarketPrice(readout.low, assetClass, symbol)}
               </span>
             </span>
-            <span className={mutedText}>
+            <span style={{ color: legendLabelColor }}>
               C{' '}
-              <span style={{ color: isUp ? upCol : downCol }}>
+              <span style={{ color: ohlcValueColor }}>
                 {formatMarketPrice(readout.close, assetClass, symbol)}
               </span>
             </span>
-            <span style={{ color: isUp ? upCol : downCol }}>
+            <span style={{ color: ohlcValueColor }}>
               {readout.change >= 0 ? '+' : ''}
               {readout.changePercent.toFixed(2)}%
             </span>
             {readout.volume > 0 && (
-              <span className={mutedText}>
+              <span style={{ color: legendLabelColor }}>
                 Vol{' '}
-                <span className={isLightTheme ? 'text-slate-800' : 'text-slate-200'}>
+                <span style={{ color: legendPrimaryColor }}>
                   {formatVolumeCompact(readout.volume)}
                 </span>
               </span>
             )}
             {activeIndicators.includes('orderflow') && (
               <>
-                <span className={mutedText}>
-                  Buy <span style={{ color: upCol }}>{formatOrderflowCompact(readout.buyVol)}</span>
+                <span style={{ color: legendLabelColor }}>
+                  Buy{' '}
+                  <span style={{ color: settings.legendUseCandleColors ? upCol : legendPrimaryColor }}>
+                    {formatOrderflowCompact(readout.buyVol)}
+                  </span>
                 </span>
-                <span className={mutedText}>
+                <span style={{ color: legendLabelColor }}>
                   Sell{' '}
-                  <span style={{ color: downCol }}>{formatOrderflowCompact(readout.sellVol)}</span>
+                  <span style={{ color: settings.legendUseCandleColors ? downCol : legendPrimaryColor }}>
+                    {formatOrderflowCompact(readout.sellVol)}
+                  </span>
                 </span>
-                <span className={mutedText}>
+                <span style={{ color: legendLabelColor }}>
                   Δ{' '}
-                  <span style={{ color: readout.delta >= 0 ? upCol : downCol }}>
+                  <span
+                    style={{
+                      color: settings.legendUseCandleColors
+                        ? readout.delta >= 0
+                          ? upCol
+                          : downCol
+                        : legendPrimaryColor,
+                    }}
+                  >
                     {readout.delta >= 0 ? '+' : ''}
                     {formatOrderflowCompact(readout.delta)}
                   </span>
                 </span>
-                <span className={mutedText}>
+                <span style={{ color: legendLabelColor }}>
                   POC{' '}
                   <span className={isLightTheme ? 'text-amber-600' : 'text-amber-300'}>
                     {formatMarketPrice(readout.pocPrice, assetClass, symbol)}
@@ -2210,8 +2567,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 </span>
               </>
             )}
-            {settings.showCountdown && (
-              <span className={mutedText}>
+            {settings.showCountdown && !isReplayMode && (
+              <span style={{ color: legendLabelColor }}>
                 Close{' '}
                 <span
                   className={`font-semibold ${
@@ -2223,20 +2580,23 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               </span>
             )}
             {oldestLoadedTime && (
-              <span className={`hidden xl:inline ${mutedText}`}>
+              <span className="hidden xl:inline" style={{ color: legendLabelColor }}>
                 Since{' '}
-                <span className={isLightTheme ? 'text-slate-800' : 'text-slate-300'}>
+                <span style={{ color: legendPrimaryColor }}>
                   {timeFmts.sinceDate.format(new Date(oldestLoadedTime * 1000))}
                 </span>
               </span>
             )}
             {loadingMoreHistory && (
-              <span className="text-teal-500">Loading earlier bars...</span>
+              <span className="inline-flex items-center gap-1 text-teal-500">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Loading data...
+              </span>
             )}
             {latestTick?.bid !== undefined && latestTick?.ask !== undefined && (
-              <span className={`hidden xl:inline ${mutedText}`}>
+              <span className="hidden xl:inline" style={{ color: legendLabelColor }}>
                 B/A{' '}
-                <span className={isLightTheme ? 'text-slate-800' : 'text-slate-200'}>
+                <span style={{ color: legendPrimaryColor }}>
                   {latestTick.bid.toFixed(precision)} / {latestTick.ask.toFixed(precision)}
                 </span>
               </span>
@@ -2308,28 +2668,124 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
           <div className={`h-3.5 w-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`} />
 
-          {/* Color Switcher */}
-          <div className="flex items-center gap-1">
-            {QUICK_EDIT_COLORS.map((hex) => {
-              const displayHex = isLightTheme && hex === '#E2E8F0' ? '#0F172A' : hex;
-              return (
-                <button
-                  key={hex}
-                  type="button"
-                  onClick={() => onUpdateDrawing({ ...selectedDrawing, color: hex })}
-                  title="Change drawing color"
-                  aria-label={`Color ${hex}`}
-                  className={`h-3 w-3 rounded-full transition-transform ${
-                    selectedDrawing.color === hex
-                      ? isLightTheme
-                        ? 'scale-125 ring-1 ring-slate-900 ring-offset-1 ring-offset-white'
-                        : 'scale-125 ring-1 ring-white ring-offset-1 ring-offset-[#131722]'
-                      : 'opacity-75 hover:opacity-100'
+          {/* Color Palette Trigger + Popover */}
+          <div ref={editPaletteRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setEditPaletteOpen((v) => !v)}
+              aria-haspopup="menu"
+              aria-expanded={editPaletteOpen}
+              title="Drawing Color Palette"
+              aria-label="Drawing Color Palette"
+              className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 transition-colors ${
+                editPaletteOpen
+                  ? isLightTheme
+                    ? 'bg-teal-50 text-teal-700'
+                    : 'bg-[#1E222D] text-teal-300'
+                  : isLightTheme
+                  ? 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
+              }`}
+            >
+              <Palette className="h-3.5 w-3.5" />
+              <span
+                className={`h-3 w-3 rounded-sm border ${
+                  isLightTheme ? 'border-slate-300' : 'border-white/25'
+                }`}
+                style={{ backgroundColor: selectedDrawing.color }}
+              />
+            </button>
+
+            {editPaletteOpen && (
+              <div
+                role="menu"
+                aria-label="Drawing Color Palette"
+                className={`absolute top-full left-0 z-40 mt-1.5 w-52 rounded-lg border p-2 shadow-2xl backdrop-blur-sm ${
+                  isLightTheme
+                    ? 'border-slate-200 bg-white text-slate-800'
+                    : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+                }`}
+              >
+                <div
+                  className={`mb-2 flex items-center justify-between px-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                    isLightTheme ? 'text-slate-400' : 'text-slate-500'
                   }`}
-                  style={{ backgroundColor: displayHex }}
-                />
-              );
-            })}
+                >
+                  <span>Color Palette</span>
+                  <span className="font-mono">{selectedDrawing.color.toUpperCase()}</span>
+                </div>
+                <div className="grid grid-cols-5 gap-2">
+                  {EDIT_PALETTE_COLORS.map((c) => {
+                    const selected =
+                      selectedDrawing.color.toUpperCase() === c.hex.toUpperCase();
+                    const lightSwatch = getColorLuminance(c.hex) > 0.68;
+                    return (
+                      <button
+                        key={c.hex}
+                        type="button"
+                        onClick={() => {
+                          onUpdateDrawing({ ...selectedDrawing, color: c.hex });
+                          setEditPaletteOpen(false);
+                        }}
+                        title={c.name}
+                        aria-label={`Select ${c.name} color`}
+                        className={`flex h-7 w-7 items-center justify-center rounded-md border transition-transform hover:scale-105 ${
+                          selected
+                            ? 'ring-2 ring-teal-500 ring-offset-1 ' +
+                              (isLightTheme ? 'ring-offset-white' : 'ring-offset-[#131722]')
+                            : isLightTheme
+                            ? 'border-slate-300'
+                            : 'border-white/20'
+                        }`}
+                        style={{ backgroundColor: c.hex }}
+                      >
+                        {selected && (
+                          <Check
+                            className={`h-3.5 w-3.5 ${
+                              lightSwatch ? 'text-slate-900' : 'text-white'
+                            }`}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div
+                  className={`mt-2.5 flex items-center justify-between border-t pt-2 text-[11px] ${
+                    isLightTheme
+                      ? 'border-slate-200 text-slate-600'
+                      : 'border-[#2A2E39] text-slate-300'
+                  }`}
+                >
+                  <span>Custom color</span>
+                  <label
+                    className={`flex cursor-pointer items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                      isLightTheme
+                        ? 'border-slate-200 bg-slate-50 hover:border-slate-300'
+                        : 'border-[#2A2E39] bg-[#0B0E14] hover:border-slate-500'
+                    }`}
+                  >
+                    <input
+                      type="color"
+                      value={
+                        /^#[0-9A-Fa-f]{6}$/.test(selectedDrawing.color)
+                          ? selectedDrawing.color
+                          : '#26A69A'
+                      }
+                      onChange={(e) =>
+                        onUpdateDrawing({
+                          ...selectedDrawing,
+                          color: e.target.value.toUpperCase(),
+                        })
+                      }
+                      aria-label="Custom drawing color"
+                      className="h-4 w-5 cursor-pointer border-0 bg-transparent p-0"
+                    />
+                    <span>Pick</span>
+                  </label>
+                </div>
+              </div>
+            )}
           </div>
 
           {selectedDrawing.type !== 'text' && selectedDrawing.type !== 'measure' && (
@@ -2458,19 +2914,103 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       )}
 
       {/* TradingView-Style Right Price-Axis Live Price + Candle Close Countdown Tag */}
-      {liveReadout && priceTagY !== null && (
-        <div
-          className="pointer-events-none absolute right-0.5 z-20 flex min-w-[78px] flex-col items-end rounded-l px-1.5 py-0.5 font-mono leading-tight text-white shadow-sm tabular-nums"
-          style={{
-            top: `${Math.round(priceTagY - (settings.showCountdown ? 12 : 8))}px`,
-            backgroundColor: isLiveCandleUp ? upCol : downCol,
-          }}
-        >
-          <span className="text-[11px] font-semibold">
-            {formatMarketPrice(liveReadout.close, assetClass, symbol)}
-          </span>
-          {settings.showCountdown && (
-            <span className="text-[10px] font-medium text-white/95">{countdownText}</span>
+      {liveReadout &&
+        priceTagY !== null &&
+        (() => {
+          const tagBg = isLiveCandleUp ? upCol : downCol;
+          const tagIsLight = getColorLuminance(tagBg) > 0.62;
+          const bgIsLight = getColorLuminance(settings.chartBgColor) > 0.55;
+          const tagTextColor = tagIsLight ? '#0F172A' : '#FFFFFF';
+          const tagCountdownColor = tagIsLight
+            ? 'rgba(15, 23, 42, 0.78)'
+            : 'rgba(255, 255, 255, 0.92)';
+          const tagBorder =
+            bgIsLight && tagIsLight
+              ? '0.5px solid rgba(15, 23, 42, 0.14)'
+              : !bgIsLight && !tagIsLight
+              ? '0.5px solid rgba(255, 255, 255, 0.12)'
+              : undefined;
+          const tagShadow =
+            bgIsLight && tagIsLight
+              ? '0 1px 4px rgba(15, 23, 42, 0.12)'
+              : '0 1px 3px rgba(0, 0, 0, 0.25)';
+
+          return (
+            <div
+              className="pointer-events-none absolute right-0.5 z-[22] flex min-w-[78px] flex-col items-end rounded-l px-1.5 py-0.5 font-mono leading-tight tabular-nums"
+              style={{
+                top: `${Math.round(priceTagY - (settings.showCountdown && !isReplayMode ? 12 : 8))}px`,
+                backgroundColor: tagBg,
+                color: tagTextColor,
+                border: tagBorder,
+                boxShadow: tagShadow,
+              }}
+            >
+              <span className="text-[11px] font-semibold">
+                {formatMarketPrice(liveReadout.close, assetClass, symbol)}
+              </span>
+              {settings.showCountdown && !isReplayMode && (
+                <span
+                  className="text-[10px] font-medium"
+                  style={{ color: tagCountdownColor }}
+                >
+                  {countdownText}
+                </span>
+              )}
+            </div>
+          );
+        })()}
+
+      {/* Pinned Price Levels Quick-Manage Strip (1-click delete directly from chart) */}
+      {priceLevels.length > 0 && (
+        <div className="pointer-events-none absolute bottom-9 left-3 z-20 flex max-w-[calc(100%-340px)] flex-wrap items-center gap-1.5">
+          {priceLevels.map((lvl) => (
+            <div
+              key={lvl.id}
+              className={`pointer-events-auto inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] shadow-xs backdrop-blur-xs tabular-nums ${
+                isLightTheme
+                  ? 'border-amber-500/35 bg-white/92 text-slate-800'
+                  : 'border-amber-500/35 bg-[#131722]/90 text-slate-200'
+              }`}
+            >
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ backgroundColor: lvl.color }}
+              />
+              <span className="font-sans text-[10px] font-medium text-amber-500">
+                {lvl.label}
+              </span>
+              <span>{formatMarketPrice(lvl.price, assetClass, symbol)}</span>
+              {onRemovePriceLevel && (
+                <button
+                  type="button"
+                  onClick={() => onRemovePriceLevel(lvl.id)}
+                  title={`Remove ${lvl.label} (${formatMarketPrice(lvl.price, assetClass, symbol)})`}
+                  aria-label={`Remove ${lvl.label}`}
+                  className={`ml-0.5 rounded p-0.5 transition-colors ${
+                    isLightTheme
+                      ? 'text-slate-400 hover:bg-red-50 hover:text-red-600'
+                      : 'text-slate-400 hover:bg-red-500/15 hover:text-red-400'
+                  }`}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          ))}
+          {priceLevels.length > 1 && onClearPriceLevels && (
+            <button
+              type="button"
+              onClick={onClearPriceLevels}
+              title="Remove all pinned levels on this chart"
+              className={`pointer-events-auto rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                isLightTheme
+                  ? 'border-slate-200 bg-white/92 text-slate-500 hover:border-red-300 hover:text-red-600'
+                  : 'border-[#2A2E39] bg-[#131722]/90 text-slate-400 hover:border-red-500/40 hover:text-red-400'
+              }`}
+            >
+              Clear levels
+            </button>
           )}
         </div>
       )}
@@ -2553,8 +3093,50 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           className="pointer-events-none absolute inset-0 z-10 h-full w-full"
         />
 
+        {/* Bar Replay Cut-Point Selection Overlay */}
+        {replaySelecting && (
+          <div
+            className="absolute top-0 right-[82px] bottom-[28px] left-0 z-25 cursor-crosshair"
+            onPointerMove={(e) => {
+              const el = containerRef.current;
+              const chart = chartRef.current;
+              if (!el || !chart || candles.length === 0) return;
+              const rect = el.getBoundingClientRect();
+              const x = e.clientX - rect.left;
+              const logical = chart.timeScale().coordinateToLogical(x);
+              if (logical === null) return;
+              const idx = Math.max(1, Math.min(candles.length - 1, Math.round(logical)));
+              setReplayHoverIndex(idx);
+            }}
+            onPointerDown={(e) => {
+              if (e.button === 2) {
+                e.preventDefault();
+                onCancelReplaySelect?.();
+                return;
+              }
+              if (e.button !== 0) return;
+              const el = containerRef.current;
+              const chart = chartRef.current;
+              if (!el || !chart || candles.length === 0) return;
+              const rect = el.getBoundingClientRect();
+              const x = e.clientX - rect.left;
+              const logical = chart.timeScale().coordinateToLogical(x);
+              if (logical === null) return;
+              const idx = Math.max(1, Math.min(candles.length - 1, Math.round(logical)));
+              setReplayHoverIndex(null);
+              onSelectReplayCutoff?.(idx);
+            }}
+            onPointerLeave={() => setReplayHoverIndex(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setReplayHoverIndex(null);
+              onCancelReplaySelect?.();
+            }}
+          />
+        )}
+
         {/* Interactive Drawing Capture Layer (only intercepts pointer when a drawing tool is active) */}
-        {activeTool !== 'cursor' && (
+        {!replaySelecting && activeTool !== 'cursor' && (
           <div
             className="absolute top-0 right-[82px] bottom-[28px] left-0 z-15 cursor-crosshair"
             onPointerDown={handleDrawPointerDown}
@@ -2634,15 +3216,79 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         </div>
       )}
 
+      {/* Visible Data Loading Banner (switching symbol/TF or scrolling earlier history) */}
+      {((loading && candles.length > 0) || loadingMoreHistory) && (
+        <div
+          className={`pointer-events-none absolute top-14 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium shadow-lg backdrop-blur-xs ${
+            isLightTheme
+              ? 'border-teal-500/40 bg-white/95 text-slate-800'
+              : 'border-teal-500/40 bg-[#131722]/95 text-slate-100'
+          }`}
+        >
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-teal-500" />
+          <span className="whitespace-nowrap">
+            {loading
+              ? `Loading ${displaySymbol} (${interval}) data...`
+              : `Loading previous ${interval} data...`}
+          </span>
+        </div>
+      )}
+
+      {/* No Data Available Notice When Scrolled to Earliest Free Bar */}
+      {!loading &&
+        !loadingMoreHistory &&
+        !hasMoreHistory &&
+        !isReplayMode &&
+        candles.length > 0 &&
+        isAtEarliestEdge && (
+          <div
+            className={`pointer-events-none absolute top-14 left-1/2 z-25 flex -translate-x-1/2 items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium shadow-lg backdrop-blur-xs ${
+              isLightTheme
+                ? 'border-amber-500/50 bg-white/95 text-slate-800'
+                : 'border-amber-500/40 bg-[#131722]/95 text-slate-100'
+            }`}
+          >
+            <Info className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <span className="whitespace-nowrap">No data available in free chart</span>
+            {oldestLoadedTime && (
+              <span className={`whitespace-nowrap font-mono text-[11px] ${mutedText}`}>
+                · Earliest {timeFmts.sinceDate.format(new Date(oldestLoadedTime * 1000))}
+              </span>
+            )}
+          </div>
+        )}
+
       {loading && candles.length === 0 && (
         <div
           className={`absolute inset-0 z-30 flex items-center justify-center ${
-            isLightTheme ? 'bg-white/85' : 'bg-[#0F131A]/80'
+            isLightTheme ? 'bg-white/85' : 'bg-[#0F131A]/85'
           }`}
         >
-          <span className={`font-mono text-xs ${mutedText}`}>
-            Fetching live {displaySymbol} market candles...
-          </span>
+          <div
+            className={`flex items-center gap-2.5 rounded-lg border px-4 py-2.5 text-xs font-medium shadow-lg ${
+              isLightTheme
+                ? 'border-slate-200 bg-white text-slate-800'
+                : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+            }`}
+          >
+            <Loader2 className="h-4 w-4 animate-spin text-teal-500" />
+            <span>Loading {displaySymbol} ({interval}) chart data...</span>
+          </div>
+        </div>
+      )}
+
+      {!loading && candles.length === 0 && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+          <div
+            className={`flex items-center gap-2.5 rounded-lg border px-4 py-2.5 text-xs font-medium shadow-lg ${
+              isLightTheme
+                ? 'border-amber-500/40 bg-white/95 text-slate-800'
+                : 'border-amber-500/40 bg-[#131722]/95 text-slate-100'
+            }`}
+          >
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
+            <span>No data available in free chart</span>
+          </div>
         </div>
       )}
     </div>

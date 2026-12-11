@@ -523,41 +523,64 @@ export async function getExnessHistoryBefore(
   const monthsPerBatch =
     intervalKey === '1D' || intervalKey === '1W'
       ? 3
-      : intervalKey === '1h' || intervalKey === '4h'
+      : intervalKey === '1h' ||
+        intervalKey === '4h' ||
+        intervalKey === '15m' ||
+        intervalKey === '5m'
       ? 2
       : 1;
 
-  const targets: Array<{ year: number; month: number }> = [];
-  for (let i = 0; i < monthsPerBatch; i++) {
-    if (y < minYear) break;
-    targets.push({ year: y, month: m });
-    const next = stepMonthBack(y, m);
-    y = next.year;
-    m = next.month;
-  }
-
-  if (targets.length === 0) {
-    return { candles: [], hasMore: false };
-  }
-
-  const batches = await Promise.all(
-    targets.map((t) => getExnessMonth1m(exnessSymbol, t.year, t.month))
-  );
-
   const dedup = new Map<number, OhlcvCandle>();
-  for (const batch of batches) {
-    for (const c of batch) {
-      if (c.time < beforeSec) dedup.set(c.time, c);
+  let attempts = 0;
+
+  while (attempts < 4 && y >= minYear) {
+    attempts++;
+    const targets: Array<{ year: number; month: number }> = [];
+    for (let i = 0; i < monthsPerBatch; i++) {
+      if (y < minYear) break;
+      targets.push({ year: y, month: m });
+      const next = stepMonthBack(y, m);
+      y = next.year;
+      m = next.month;
+    }
+
+    if (targets.length === 0) {
+      return { candles: [], hasMore: false };
+    }
+
+    const batches = await Promise.all(
+      targets.map((t) => getExnessMonth1m(exnessSymbol, t.year, t.month))
+    );
+
+    for (const batch of batches) {
+      for (const c of batch) {
+        if (c.time < beforeSec) {
+          dedup.set(c.time, c);
+        }
+      }
+    }
+
+    if (dedup.size > 0) {
+      const combined1m = Array.from(dedup.values()).sort((a, b) => a.time - b.time);
+      const aggregated = aggregateExnessCandles(combined1m, intervalKey).filter(
+        (c) => c.time < beforeSec
+      );
+      if (aggregated.length > 0 && (aggregated.length >= 200 || y < minYear || attempts >= 4)) {
+        // Silently prefetch the next earlier month so continued left-scroll is instant
+        if (y >= minYear) {
+          void getExnessMonth1m(exnessSymbol, y, m);
+        }
+        return {
+          candles: aggregated,
+          hasMore: y >= minYear,
+        };
+      }
     }
   }
-  const combined1m = Array.from(dedup.values()).sort((a, b) => a.time - b.time);
-  const aggregated = aggregateExnessCandles(combined1m, intervalKey).filter(
-    (c) => c.time < beforeSec
-  );
 
   return {
-    candles: aggregated,
-    hasMore: y >= minYear && aggregated.length > 0,
+    candles: [],
+    hasMore: false,
   };
 }
 
@@ -642,6 +665,32 @@ export function getCachedExnessQuoteSummary(exnessSymbol: string): {
   } catch {
     return null;
   }
+}
+
+const yearWarmPromises = new Map<string, Promise<void>>();
+
+export function warmExnessYearInBackground(exnessSymbol: string) {
+  if (yearWarmPromises.has(exnessSymbol)) return;
+  const task = (async () => {
+    try {
+      const now = new Date();
+      let y = now.getUTCFullYear();
+      let m = now.getUTCMonth() + 1;
+      for (let i = 0; i < 14; i++) {
+        try {
+          await getExnessMonth1m(exnessSymbol, y, m);
+        } catch {
+          // Ignore individual month warmup errors
+        }
+        const prev = stepMonthBack(y, m);
+        y = prev.year;
+        m = prev.month;
+      }
+    } catch {
+      yearWarmPromises.delete(exnessSymbol);
+    }
+  })();
+  yearWarmPromises.set(exnessSymbol, task);
 }
 
 export function warmExnessCacheInBackground(symbols: string[]) {

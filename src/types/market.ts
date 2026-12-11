@@ -122,7 +122,7 @@ export interface ChartDrawing {
   createdAt?: number;
 }
 
-export type LayoutThemeId = 'dark' | 'midnight' | 'light';
+export type LayoutThemeId = 'dark' | 'midnight' | 'light' | 'monochrome';
 
 export interface ChartSettings {
   theme: LayoutThemeId;
@@ -132,11 +132,16 @@ export interface ChartSettings {
   axisTextColor: string;
   upCandleColor: string;
   downCandleColor: string;
+  borderUpColor: string;
+  borderDownColor: string;
   wickUpColor: string;
   wickDownColor: string;
+  showBorders: boolean;
   showWicks: boolean;
   showPriceLine: boolean;
   showCountdown: boolean;
+  legendTextColor: string;
+  legendUseCandleColors: boolean;
   timezone: string;
   crosshairColor: string;
 }

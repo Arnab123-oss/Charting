@@ -9,6 +9,7 @@ import {
   getExnessHistoryBefore,
   getExnessInitial1m,
   warmExnessCacheInBackground,
+  warmExnessYearInBackground,
 } from './server/exness.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1006,10 +1007,10 @@ async function fetchCoinbaseHistoryBefore(
   beforeSec: number
 ): Promise<{ candles: OhlcvCandle[]; hasMore: boolean }> {
   const granularityMap: Record<string, { gran: number; pages: number; aggregateHours?: number }> = {
-    '1m': { gran: 60, pages: 6 },
-    '5m': { gran: 300, pages: 6 },
-    '15m': { gran: 900, pages: 6 },
-    '1h': { gran: 3600, pages: 6 },
+    '1m': { gran: 60, pages: 8 },
+    '5m': { gran: 300, pages: 10 },
+    '15m': { gran: 900, pages: 10 },
+    '1h': { gran: 3600, pages: 8 },
     '4h': { gran: 3600, pages: 8, aggregateHours: 4 },
   };
   const cfg = granularityMap[intervalKey];
@@ -1017,26 +1018,36 @@ async function fetchCoinbaseHistoryBefore(
 
   const pageSpan = 300 * cfg.gran;
   const pageIndices = Array.from({ length: cfg.pages }, (_, i) => i);
+  const rawPages: OhlcvCandle[][] = [];
+  let sawTransientError = false;
 
-  const rawPages = await Promise.all(
-    pageIndices.map(async (idx) => {
-      const endSec = beforeSec - idx * pageSpan;
-      const startSec = endSec - pageSpan;
-      if (endSec <= 0) return [] as OhlcvCandle[];
-      const url = `https://api.exchange.coinbase.com/products/${encodeURIComponent(
-        pair
-      )}/candles?granularity=${cfg.gran}&start=${encodeURIComponent(
-        new Date(startSec * 1000).toISOString()
-      )}&end=${encodeURIComponent(new Date(endSec * 1000).toISOString())}`;
+  const fetchOnePage = async (idx: number): Promise<OhlcvCandle[]> => {
+    const endSec = beforeSec - idx * pageSpan;
+    const startSec = endSec - pageSpan;
+    if (endSec <= 0) return [];
+    const url = `https://api.exchange.coinbase.com/products/${encodeURIComponent(
+      pair
+    )}/candles?granularity=${cfg.gran}&start=${encodeURIComponent(
+      new Date(startSec * 1000).toISOString()
+    )}&end=${encodeURIComponent(new Date(endSec * 1000).toISOString())}`;
 
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const res = await fetch(url, {
           headers: { 'User-Agent': 'Ledgerline/1.0' },
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(6500),
         });
-        if (!res.ok) return [] as OhlcvCandle[];
+        if (res.status === 429 || res.status >= 500) {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 380 + idx * 40));
+            continue;
+          }
+          sawTransientError = true;
+          return [];
+        }
+        if (!res.ok) return [];
         const rows = (await res.json()) as Array<[number, number, number, number, number, number]>;
-        if (!Array.isArray(rows)) return [] as OhlcvCandle[];
+        if (!Array.isArray(rows)) return [];
         return rows
           .filter(
             (r) =>
@@ -1058,10 +1069,22 @@ async function fetchCoinbaseHistoryBefore(
             volume: Number.isFinite(r[5]) ? r[5] : 0,
           }));
       } catch {
-        return [] as OhlcvCandle[];
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        sawTransientError = true;
+        return [];
       }
-    })
-  );
+    }
+    return [];
+  };
+
+  for (let i = 0; i < pageIndices.length; i += 4) {
+    const chunk = pageIndices.slice(i, i + 4);
+    const results = await Promise.all(chunk.map(fetchOnePage));
+    for (const r of results) rawPages.push(r);
+  }
 
   const dedup = new Map<number, OhlcvCandle>();
   for (const page of rawPages) {
@@ -1076,7 +1099,9 @@ async function fetchCoinbaseHistoryBefore(
   }
 
   const tenYearsAgo = Math.floor(Date.now() / 1000) - 10 * 365 * 86400;
-  const hasMore = sorted.length > 0 && sorted[0].time > tenYearsAgo;
+  const hasMore =
+    (sorted.length > 0 && sorted[0].time > tenYearsAgo) ||
+    (sorted.length === 0 && sawTransientError);
   return { candles: sorted, hasMore };
 }
 
@@ -1300,6 +1325,7 @@ async function startServer() {
       const resolved = resolveSymbol(rawSymbol);
 
       if (resolved.exnessSymbol) {
+        warmExnessYearInBackground(resolved.exnessSymbol);
         const sqSpot = resolved.swissquotePair
           ? await getSwissquoteSpotCached(resolved.swissquotePair, resolved.exnessSymbol)
           : null;
@@ -1407,6 +1433,7 @@ async function startServer() {
       const resolved = resolveSymbol(rawSymbol);
 
       if (resolved.exnessSymbol) {
+        warmExnessYearInBackground(resolved.exnessSymbol);
         const result = await getExnessHistoryBefore(resolved.exnessSymbol, interval, before);
         res.json({
           symbol: resolved.yahooSymbol,

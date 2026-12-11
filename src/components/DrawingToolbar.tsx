@@ -1,16 +1,17 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  ArrowUpRight,
+  Check,
+  ChevronRight,
   Eraser,
   Minus,
   MousePointer2,
+  Palette,
   PenTool,
   Ruler,
   SeparatorVertical,
   SlidersHorizontal,
   Square,
   Trash2,
-  TrendingUp,
   Type,
   Undo2,
 } from 'lucide-react';
@@ -79,45 +80,119 @@ const PolylinePathIcon: React.FC<{ className?: string }> = ({ className }) => (
   </svg>
 );
 
-const TOOLS: {
+interface ToolOption {
   id: DrawingToolId;
   label: string;
+  shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
-}[] = [
-  { id: 'cursor', label: 'Cursor / Select & Edit (Esc)', icon: MousePointer2 },
-  { id: 'measure', label: 'Measure Pips & Price Range (A → B)', icon: Ruler },
-  { id: 'trendline', label: 'Line A → B (drag or 2 clicks)', icon: TrendingUp },
+}
+
+const LINE_GROUP_TOOLS: ToolOption[] = [
   {
     id: 'hsegment',
     label: 'Horizontal Line A → B (bounded, not whole chart)',
+    shortLabel: 'Horizontal Line A → B',
     icon: HorizontalSegmentIcon,
   },
-  { id: 'ray', label: 'Extended Ray (drag or 2 clicks)', icon: ArrowUpRight },
-  { id: 'hline', label: 'Full Horizontal Line (spans whole chart)', icon: Minus },
-  { id: 'vline', label: 'Vertical Line (click)', icon: SeparatorVertical },
+  {
+    id: 'hline',
+    label: 'Full Horizontal Line (spans whole chart)',
+    shortLabel: 'Full Horizontal Line',
+    icon: Minus,
+  },
+  {
+    id: 'vline',
+    label: 'Vertical Line (click)',
+    shortLabel: 'Vertical Line',
+    icon: SeparatorVertical,
+  },
+];
+
+const WAVE_GROUP_TOOLS: ToolOption[] = [
   {
     id: 'elliott',
     label: 'Elliott Impulse Wave (0)-(1)-(2)-(3)-(4)-(5)',
+    shortLabel: 'Elliott Wave (0-5)',
     icon: ElliottWaveIcon,
   },
   {
     id: 'polyline',
     label: 'Multi-Point Path (click vertices, double-click/Enter to finish)',
+    shortLabel: 'Multi-Point Wave / Path',
     icon: PolylinePathIcon,
   },
-  { id: 'fib', label: 'Fibonacci Retracement (drag or 2 clicks)', icon: SlidersHorizontal },
-  { id: 'rect', label: 'Rectangle Zone (drag or 2 clicks)', icon: Square },
-  { id: 'brush', label: 'Freehand Brush (drag)', icon: PenTool },
-  { id: 'text', label: 'Text Note (double-click to edit)', icon: Type },
 ];
 
-const COLORS: { hex: string; name: string }[] = [
-  { hex: '#26A69A', name: 'Teal' },
-  { hex: '#2563EB', name: 'TradingView Blue' },
-  { hex: '#F59E0B', name: 'Amber' },
-  { hex: '#EF5350', name: 'Coral Red' },
-  { hex: '#E2E8F0', name: 'Slate / Contrast' },
+const STANDALONE_TOP_TOOLS: ToolOption[] = [
+  {
+    id: 'cursor',
+    label: 'Cursor / Select & Edit (Esc)',
+    shortLabel: 'Cursor',
+    icon: MousePointer2,
+  },
+  {
+    id: 'measure',
+    label: 'Measure Pips & Price Range (A → B)',
+    shortLabel: 'Measure Pips',
+    icon: Ruler,
+  },
 ];
+
+const STANDALONE_BOTTOM_TOOLS: ToolOption[] = [
+  {
+    id: 'fib',
+    label: 'Fibonacci Retracement (drag or 2 clicks)',
+    shortLabel: 'Fibonacci',
+    icon: SlidersHorizontal,
+  },
+  {
+    id: 'rect',
+    label: 'Rectangle Zone (drag or 2 clicks)',
+    shortLabel: 'Rectangle',
+    icon: Square,
+  },
+  {
+    id: 'brush',
+    label: 'Freehand Brush (drag)',
+    shortLabel: 'Brush',
+    icon: PenTool,
+  },
+  {
+    id: 'text',
+    label: 'Text Note (double-click to edit)',
+    shortLabel: 'Text Note',
+    icon: Type,
+  },
+];
+
+const PALETTE_COLORS: { hex: string; name: string }[] = [
+  { hex: '#26A69A', name: 'Teal' },
+  { hex: '#10B981', name: 'Emerald' },
+  { hex: '#38BDF8', name: 'Sky Blue' },
+  { hex: '#2563EB', name: 'Royal Blue' },
+  { hex: '#8B5CF6', name: 'Violet' },
+  { hex: '#F59E0B', name: 'Amber' },
+  { hex: '#F97316', name: 'Orange' },
+  { hex: '#EF5350', name: 'Coral Red' },
+  { hex: '#EC4899', name: 'Pink' },
+  { hex: '#EAB308', name: 'Gold' },
+  { hex: '#FFFFFF', name: 'White' },
+  { hex: '#E2E8F0', name: 'Light Slate' },
+  { hex: '#94A3B8', name: 'Steel Gray' },
+  { hex: '#334155', name: 'Charcoal' },
+  { hex: '#000000', name: 'Black' },
+];
+
+function isLightSwatch(hex: string): boolean {
+  const clean = hex.trim().replace('#', '');
+  if (clean.length !== 6) return false;
+  const r = Number.parseInt(clean.slice(0, 2), 16);
+  const g = Number.parseInt(clean.slice(2, 4), 16);
+  const b = Number.parseInt(clean.slice(4, 6), 16);
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.68;
+}
+
+type FlyoutGroupId = 'lines' | 'waves' | 'palette';
 
 export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
   activeTool,
@@ -131,131 +206,469 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
   onUndoLast,
   onClearAll,
 }) => {
+  const asideRef = useRef<HTMLElement>(null);
+  const linesRowRef = useRef<HTMLDivElement>(null);
+  const wavesRowRef = useRef<HTMLDivElement>(null);
+  const paletteBtnRef = useRef<HTMLButtonElement>(null);
+  const flyoutRef = useRef<HTMLDivElement>(null);
+
+  const [lastLineTool, setLastLineTool] = useState<DrawingToolId>('hsegment');
+  const [lastWaveTool, setLastWaveTool] = useState<DrawingToolId>('elliott');
+  const [openFlyout, setOpenFlyout] = useState<{
+    group: FlyoutGroupId;
+    top: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (LINE_GROUP_TOOLS.some((t) => t.id === activeTool)) {
+      setLastLineTool(activeTool);
+    } else if (WAVE_GROUP_TOOLS.some((t) => t.id === activeTool)) {
+      setLastWaveTool(activeTool);
+    }
+  }, [activeTool]);
+
+  useEffect(() => {
+    if (!openFlyout) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        flyoutRef.current?.contains(target) ||
+        linesRowRef.current?.contains(target) ||
+        wavesRowRef.current?.contains(target) ||
+        paletteBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setOpenFlyout(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenFlyout(null);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openFlyout]);
+
+  const toggleFlyout = (group: FlyoutGroupId, anchorEl: HTMLElement | null) => {
+    if (openFlyout?.group === group) {
+      setOpenFlyout(null);
+      return;
+    }
+    const asideRect = asideRef.current?.getBoundingClientRect();
+    const anchorRect = anchorEl?.getBoundingClientRect();
+    const rawTop = asideRect && anchorRect ? anchorRect.top - asideRect.top : 64;
+    const maxTop = asideRect ? Math.max(8, asideRect.height - (group === 'palette' ? 210 : 140)) : rawTop;
+    const top = Math.max(4, Math.min(rawTop, maxTop));
+    setOpenFlyout({ group, top });
+  };
+
+  const renderGroupedButton = (
+    group: 'lines' | 'waves',
+    tools: ToolOption[],
+    lastSelectedId: DrawingToolId,
+    rowRef: React.RefObject<HTMLDivElement | null>,
+    groupTitle: string
+  ) => {
+    const currentTool = tools.find((t) => t.id === lastSelectedId) ?? tools[0];
+    const CurrentIcon = currentTool.icon;
+    const isGroupActive = tools.some((t) => t.id === activeTool);
+    const isMenuOpen = openFlyout?.group === group;
+
+    return (
+      <div
+        ref={rowRef}
+        className={`flex h-7.5 w-9.5 shrink-0 items-stretch overflow-hidden rounded-md border transition-colors ${
+          isGroupActive
+            ? isLightTheme
+              ? 'border-teal-500 bg-teal-50 text-teal-700'
+              : 'border-teal-500/60 bg-teal-500/20 text-teal-300'
+            : isMenuOpen
+            ? isLightTheme
+              ? 'border-slate-300 bg-slate-200/80 text-slate-900'
+              : 'border-slate-600 bg-[#1E222D] text-white'
+            : isLightTheme
+            ? 'border-transparent text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+            : 'border-transparent text-slate-400 hover:bg-[#1E222D] hover:text-slate-100'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            onSelectTool(currentTool.id);
+            setOpenFlyout(null);
+          }}
+          title={currentTool.label}
+          aria-label={currentTool.label}
+          className="flex flex-1 items-center justify-center focus:outline-none"
+        >
+          <CurrentIcon className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleFlyout(group, rowRef.current);
+          }}
+          title={groupTitle}
+          aria-label={groupTitle}
+          aria-expanded={isMenuOpen}
+          aria-haspopup="menu"
+          className={`flex w-3 shrink-0 items-center justify-center border-l transition-colors ${
+            isGroupActive
+              ? isLightTheme
+                ? 'border-teal-500/30 hover:bg-teal-100'
+                : 'border-teal-500/30 hover:bg-teal-500/25'
+              : isLightTheme
+              ? 'border-slate-200/70 hover:bg-slate-300/70'
+              : 'border-[#2A2E39]/80 hover:bg-[#2A2E39]'
+          }`}
+        >
+          <ChevronRight
+            className={`h-2.5 w-2.5 transition-transform ${
+              isMenuOpen ? 'rotate-90' : ''
+            }`}
+          />
+        </button>
+      </div>
+    );
+  };
+
+  const flyoutTools =
+    openFlyout?.group === 'lines'
+      ? LINE_GROUP_TOOLS
+      : openFlyout?.group === 'waves'
+      ? WAVE_GROUP_TOOLS
+      : [];
+
+  const activeColorDisplay =
+    isLightTheme && drawingColor.toUpperCase() === '#E2E8F0' ? '#0F172A' : drawingColor;
+
   return (
     <aside
+      ref={asideRef}
       aria-label="Chart drawing tools"
-      className={`flex w-11 shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r py-2 select-none ${
+      className={`relative flex w-11.5 shrink-0 flex-col border-r select-none ${
         isLightTheme
           ? 'border-slate-200 bg-slate-50'
           : 'border-[#2A2E39] bg-[#131722]'
       }`}
     >
-      {TOOLS.map((tool) => {
-        const Icon = tool.icon;
-        const active = activeTool === tool.id;
-        return (
-          <button
-            key={tool.id}
-            type="button"
-            onClick={() => onSelectTool(tool.id)}
-            title={tool.label}
-            aria-label={tool.label}
-            className={`flex h-7.5 w-8 shrink-0 items-center justify-center rounded-md border transition-colors ${
-              active
-                ? isLightTheme
-                  ? 'border-teal-500 bg-teal-50 text-teal-700'
-                  : 'border-teal-500/60 bg-teal-500/20 text-teal-300'
-                : isLightTheme
-                ? 'border-transparent text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
-                : 'border-transparent text-slate-400 hover:bg-[#1E222D] hover:text-slate-100'
-            }`}
-          >
-            <Icon className="h-4 w-4" />
-          </button>
-        );
-      })}
-
-      <div
-        className={`my-1 h-px w-6 shrink-0 ${
-          isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'
-        }`}
-      />
-
-      {/* Stroke Color Swatches */}
-      <div className="flex flex-col items-center gap-1.5 py-0.5">
-        {COLORS.map((c) => {
-          const active = drawingColor === c.hex;
-          const swatchBg = isLightTheme && c.hex === '#E2E8F0' ? '#0F172A' : c.hex;
+      <div className="toolbar-scroll flex flex-1 flex-col items-center gap-0.5 overflow-x-hidden overflow-y-auto py-2">
+        {STANDALONE_TOP_TOOLS.map((tool) => {
+          const Icon = tool.icon;
+          const active = activeTool === tool.id;
           return (
             <button
-              key={c.hex}
+              key={tool.id}
               type="button"
-              onClick={() => onSelectColor(c.hex)}
-              title={`Stroke: ${c.name}`}
-              aria-label={`Select ${c.name} color`}
-              className={`h-3.5 w-3.5 rounded-full transition-transform ${
+              onClick={() => {
+                onSelectTool(tool.id);
+                setOpenFlyout(null);
+              }}
+              title={tool.label}
+              aria-label={tool.label}
+              className={`flex h-7.5 w-9.5 shrink-0 items-center justify-center rounded-md border transition-colors ${
                 active
                   ? isLightTheme
-                    ? 'scale-125 ring-2 ring-slate-900 ring-offset-1 ring-offset-slate-50'
-                    : 'scale-125 ring-2 ring-white ring-offset-1 ring-offset-[#131722]'
-                  : 'opacity-80 hover:opacity-100'
+                    ? 'border-teal-500 bg-teal-50 text-teal-700'
+                    : 'border-teal-500/60 bg-teal-500/20 text-teal-300'
+                  : isLightTheme
+                  ? 'border-transparent text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                  : 'border-transparent text-slate-400 hover:bg-[#1E222D] hover:text-slate-100'
               }`}
-              style={{ backgroundColor: swatchBg }}
-            />
+            >
+              <Icon className="h-4 w-4" />
+            </button>
           );
         })}
-      </div>
 
-      {/* Bottom Editing Actions */}
-      <div className="mt-auto flex flex-col items-center gap-0.5 pt-2">
+        {/* Lines Group (side dropdown) */}
+        {renderGroupedButton(
+          'lines',
+          LINE_GROUP_TOOLS,
+          lastLineTool,
+          linesRowRef,
+          'Open all line drawing tools'
+        )}
+
+        {/* Waves Group (side dropdown) */}
+        {renderGroupedButton(
+          'waves',
+          WAVE_GROUP_TOOLS,
+          lastWaveTool,
+          wavesRowRef,
+          'Open all wave drawing tools'
+        )}
+
+        {STANDALONE_BOTTOM_TOOLS.map((tool) => {
+          const Icon = tool.icon;
+          const active = activeTool === tool.id;
+          return (
+            <button
+              key={tool.id}
+              type="button"
+              onClick={() => {
+                onSelectTool(tool.id);
+                setOpenFlyout(null);
+              }}
+              title={tool.label}
+              aria-label={tool.label}
+              className={`flex h-7.5 w-9.5 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                active
+                  ? isLightTheme
+                    ? 'border-teal-500 bg-teal-50 text-teal-700'
+                    : 'border-teal-500/60 bg-teal-500/20 text-teal-300'
+                  : isLightTheme
+                  ? 'border-transparent text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                  : 'border-transparent text-slate-400 hover:bg-[#1E222D] hover:text-slate-100'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+            </button>
+          );
+        })}
+
         <div
-          className={`mb-1 h-px w-6 ${
+          className={`my-1 h-px w-6 shrink-0 ${
             isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'
           }`}
         />
+
+        {/* Compact Drawing Color Palette Button */}
         <button
+          ref={paletteBtnRef}
           type="button"
-          onClick={onDeleteSelected}
-          disabled={!hasSelection}
-          title="Delete selected drawing (Del)"
-          aria-label="Delete selected drawing"
-          className={`flex h-7.5 w-8 items-center justify-center rounded-md transition-colors ${
-            hasSelection
-              ? 'text-red-500 hover:bg-red-500/15'
-              : isLightTheme
-              ? 'cursor-not-allowed text-slate-300'
-              : 'cursor-not-allowed text-slate-600'
-          }`}
-        >
-          <Trash2 className="h-4 w-4" />
-        </button>
-        <button
-          type="button"
-          onClick={onUndoLast}
-          disabled={drawingCount === 0}
-          title="Undo last drawing"
-          aria-label="Undo last drawing"
-          className={`flex h-7.5 w-8 items-center justify-center rounded-md transition-colors ${
-            drawingCount > 0
+          onClick={() => toggleFlyout('palette', paletteBtnRef.current)}
+          title={`Drawing Color Palette (${drawingColor.toUpperCase()})`}
+          aria-label="Open drawing color palette"
+          aria-expanded={openFlyout?.group === 'palette'}
+          aria-haspopup="menu"
+          className={`flex h-8.5 w-9.5 shrink-0 flex-col items-center justify-center gap-0.5 rounded-md border transition-colors ${
+            openFlyout?.group === 'palette'
               ? isLightTheme
-                ? 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
-                : 'text-slate-400 hover:bg-[#1E222D] hover:text-slate-100'
+                ? 'border-teal-500 bg-teal-50 text-teal-700'
+                : 'border-teal-500/60 bg-teal-500/20 text-teal-300'
               : isLightTheme
-              ? 'cursor-not-allowed text-slate-300'
-              : 'cursor-not-allowed text-slate-600'
+              ? 'border-transparent text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+              : 'border-transparent text-slate-300 hover:bg-[#1E222D] hover:text-white'
           }`}
         >
-          <Undo2 className="h-4 w-4" />
+          <Palette className="h-3.5 w-3.5" />
+          <span
+            className={`h-1.5 w-5 rounded-full border ${
+              isLightTheme ? 'border-slate-300' : 'border-white/25'
+            }`}
+            style={{ backgroundColor: activeColorDisplay }}
+          />
         </button>
-        <button
-          type="button"
-          onClick={onClearAll}
-          disabled={drawingCount === 0}
-          title="Clear all drawings on this symbol"
-          aria-label="Clear all drawings on this symbol"
-          className={`flex h-7.5 w-8 items-center justify-center rounded-md transition-colors ${
-            drawingCount > 0
-              ? isLightTheme
-                ? 'text-slate-600 hover:bg-red-500/10 hover:text-red-600'
-                : 'text-slate-400 hover:bg-red-500/15 hover:text-red-300'
-              : isLightTheme
-              ? 'cursor-not-allowed text-slate-300'
-              : 'cursor-not-allowed text-slate-600'
-          }`}
-        >
-          <Eraser className="h-4 w-4" />
-        </button>
+
+        {/* Bottom Editing Actions */}
+        <div className="mt-auto flex flex-col items-center gap-0.5 pt-2">
+          <div
+            className={`mb-1 h-px w-6 ${
+              isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'
+            }`}
+          />
+          <button
+            type="button"
+            onClick={onDeleteSelected}
+            disabled={!hasSelection}
+            title="Delete selected drawing (Del)"
+            aria-label="Delete selected drawing"
+            className={`flex h-7.5 w-9.5 items-center justify-center rounded-md transition-colors ${
+              hasSelection
+                ? 'text-red-500 hover:bg-red-500/15'
+                : isLightTheme
+                ? 'cursor-not-allowed text-slate-300'
+                : 'cursor-not-allowed text-slate-600'
+            }`}
+          >
+            <Trash2 className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onUndoLast}
+            disabled={drawingCount === 0}
+            title="Undo last drawing"
+            aria-label="Undo last drawing"
+            className={`flex h-7.5 w-9.5 items-center justify-center rounded-md transition-colors ${
+              drawingCount > 0
+                ? isLightTheme
+                  ? 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                  : 'text-slate-400 hover:bg-[#1E222D] hover:text-slate-100'
+                : isLightTheme
+                ? 'cursor-not-allowed text-slate-300'
+                : 'cursor-not-allowed text-slate-600'
+            }`}
+          >
+            <Undo2 className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onClearAll}
+            disabled={drawingCount === 0}
+            title="Clear all drawings on this symbol"
+            aria-label="Clear all drawings on this symbol"
+            className={`flex h-7.5 w-9.5 items-center justify-center rounded-md transition-colors ${
+              drawingCount > 0
+                ? isLightTheme
+                  ? 'text-slate-600 hover:bg-red-500/10 hover:text-red-600'
+                  : 'text-slate-400 hover:bg-red-500/15 hover:text-red-300'
+                : isLightTheme
+                ? 'cursor-not-allowed text-slate-300'
+                : 'cursor-not-allowed text-slate-600'
+            }`}
+          >
+            <Eraser className="h-4 w-4" />
+          </button>
+        </div>
       </div>
+
+      {/* Side Flyout for Lines / Waves / Color Palette */}
+      {openFlyout && (
+        <div
+          ref={flyoutRef}
+          role="menu"
+          aria-label={
+            openFlyout.group === 'lines'
+              ? 'Line Drawing Tools'
+              : openFlyout.group === 'waves'
+              ? 'Wave Drawing Tools'
+              : 'Drawing Color Palette'
+          }
+          style={{ top: `${openFlyout.top}px` }}
+          className={`absolute left-full z-40 ml-1.5 rounded-lg border p-2 shadow-2xl backdrop-blur-sm ${
+            openFlyout.group === 'palette' ? 'w-52' : 'w-56 p-1.5'
+          } ${
+            isLightTheme
+              ? 'border-slate-200 bg-white text-slate-800'
+              : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+          }`}
+        >
+          {openFlyout.group === 'palette' ? (
+            <div>
+              <div
+                className={`mb-2 flex items-center justify-between px-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                  isLightTheme ? 'text-slate-400' : 'text-slate-500'
+                }`}
+              >
+                <span>Color Palette</span>
+                <span className="font-mono">{drawingColor.toUpperCase()}</span>
+              </div>
+              <div className="grid grid-cols-5 gap-2">
+                {PALETTE_COLORS.map((c) => {
+                  const selected = drawingColor.toUpperCase() === c.hex.toUpperCase();
+                  const lightSwatch = isLightSwatch(c.hex);
+                  return (
+                    <button
+                      key={c.hex}
+                      type="button"
+                      onClick={() => {
+                        onSelectColor(c.hex);
+                        setOpenFlyout(null);
+                      }}
+                      title={c.name}
+                      aria-label={`Select ${c.name} color`}
+                      className={`flex h-7 w-7 items-center justify-center rounded-md border transition-transform hover:scale-105 ${
+                        selected
+                          ? 'ring-2 ring-teal-500 ring-offset-1 ' +
+                            (isLightTheme ? 'ring-offset-white' : 'ring-offset-[#131722]')
+                          : isLightTheme
+                          ? 'border-slate-300'
+                          : 'border-white/20'
+                      }`}
+                      style={{ backgroundColor: c.hex }}
+                    >
+                      {selected && (
+                        <Check
+                          className={`h-3.5 w-3.5 ${
+                            lightSwatch ? 'text-slate-900' : 'text-white'
+                          }`}
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              <div
+                className={`mt-2.5 flex items-center justify-between border-t pt-2 text-[11px] ${
+                  isLightTheme
+                    ? 'border-slate-200 text-slate-600'
+                    : 'border-[#2A2E39] text-slate-300'
+                }`}
+              >
+                <span>Custom color</span>
+                <label
+                  className={`flex cursor-pointer items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                    isLightTheme
+                      ? 'border-slate-200 bg-slate-50 hover:border-slate-300'
+                      : 'border-[#2A2E39] bg-[#0B0E14] hover:border-slate-500'
+                  }`}
+                >
+                  <input
+                    type="color"
+                    value={/^#[0-9A-Fa-f]{6}$/.test(drawingColor) ? drawingColor : '#26A69A'}
+                    onChange={(e) => onSelectColor(e.target.value.toUpperCase())}
+                    aria-label="Pick custom drawing color"
+                    className="h-4 w-5 cursor-pointer border-0 bg-transparent p-0"
+                  />
+                  <span>Pick</span>
+                </label>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div
+                className={`mb-1 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                  isLightTheme ? 'text-slate-400' : 'text-slate-500'
+                }`}
+              >
+                {openFlyout.group === 'lines' ? 'Line Tools' : 'Wave Tools'}
+              </div>
+              <div className="space-y-0.5">
+                {flyoutTools.map((tool) => {
+                  const Icon = tool.icon;
+                  const selected = activeTool === tool.id;
+                  return (
+                    <button
+                      key={tool.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        if (openFlyout.group === 'lines') {
+                          setLastLineTool(tool.id);
+                        } else {
+                          setLastWaveTool(tool.id);
+                        }
+                        onSelectTool(tool.id);
+                        setOpenFlyout(null);
+                      }}
+                      className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                        selected
+                          ? isLightTheme
+                            ? 'bg-teal-50 text-teal-700'
+                            : 'bg-teal-500/15 text-teal-300'
+                          : isLightTheme
+                          ? 'text-slate-700 hover:bg-slate-100'
+                          : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{tool.shortLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      )}
     </aside>
   );
 };

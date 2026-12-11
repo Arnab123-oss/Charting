@@ -211,6 +211,69 @@ export function buildCandleOrderflowProfile(
   };
 }
 
+function parseHexRgb(hex: string): { r: number; g: number; b: number } | null {
+  const clean = hex.trim().replace(/^#/, '');
+  if (clean.length === 3) {
+    const r = Number.parseInt(clean[0] + clean[0], 16);
+    const g = Number.parseInt(clean[1] + clean[1], 16);
+    const b = Number.parseInt(clean[2] + clean[2], 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return { r, g, b };
+    }
+  } else if (clean.length === 6) {
+    const r = Number.parseInt(clean.slice(0, 2), 16);
+    const g = Number.parseInt(clean.slice(2, 4), 16);
+    const b = Number.parseInt(clean.slice(4, 6), 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return { r, g, b };
+    }
+  }
+  return null;
+}
+
+function getRelativeLuminance(rgb: { r: number; g: number; b: number }): number {
+  const toLinear = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(rgb.r) + 0.7152 * toLinear(rgb.g) + 0.0722 * toLinear(rgb.b);
+}
+
+function blendRgbaOverRgb(
+  bg: { r: number; g: number; b: number },
+  fg: { r: number; g: number; b: number },
+  alpha: number
+): { r: number; g: number; b: number } {
+  return {
+    r: Math.round(bg.r * (1 - alpha) + fg.r * alpha),
+    g: Math.round(bg.g * (1 - alpha) + fg.g * alpha),
+    b: Math.round(bg.b * (1 - alpha) + fg.b * alpha),
+  };
+}
+
+function contrastRatio(l1: number, l2: number): number {
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function pickContrastTextColor(
+  surfaceRgb: { r: number; g: number; b: number },
+  preferredHex: string
+): string {
+  const surfaceLum = getRelativeLuminance(surfaceRgb);
+  const prefRgb = parseHexRgb(preferredHex);
+  if (prefRgb) {
+    const prefLum = getRelativeLuminance(prefRgb);
+    if (contrastRatio(prefLum, surfaceLum) >= 4.8) {
+      return preferredHex;
+    }
+  }
+  const whiteContrast = contrastRatio(1, surfaceLum);
+  const blackContrast = contrastRatio(0, surfaceLum);
+  return blackContrast >= whiteContrast ? '#000000' : '#FFFFFF';
+}
+
 export function renderOrderflowOverlay(
   ctx: CanvasRenderingContext2D,
   candles: OhlcvCandle[],
@@ -219,9 +282,20 @@ export function renderOrderflowOverlay(
   conv: CoordConverter,
   _assetClass: AssetClass,
   _symbol: string,
-  isLightTheme = false
+  chartBgColor: string | boolean = '#0F131A'
 ) {
   if (candles.length === 0) return;
+
+  const bgHex =
+    typeof chartBgColor === 'boolean'
+      ? chartBgColor
+        ? '#FFFFFF'
+        : '#0F131A'
+      : chartBgColor;
+  const bgRgb = parseHexRgb(bgHex) ?? { r: 15, g: 19, b: 26 };
+  const bgLum = getRelativeLuminance(bgRgb);
+  const isWhiteCanvas = bgLum >= 0.78;
+  const isLightCanvas = bgLum > 0.42;
 
   const startIdx = Math.max(0, Math.floor(visibleFromIdx) - 1);
   const endIdx = Math.min(candles.length - 1, Math.ceil(visibleToIdx) + 1);
@@ -248,6 +322,19 @@ export function renderOrderflowOverlay(
   const showDeltaStrip = barSpacingPx >= 18;
   const cellBoxW = Math.min(92, Math.max(28, barSpacingPx * 0.84));
   const halfBoxW = cellBoxW / 2;
+
+  const posFillRgb = { r: 38, g: 166, b: 154 };
+  const negFillRgb = { r: 239, g: 83, b: 80 };
+  const deltaFillAlpha = isLightCanvas ? 0.24 : 0.22;
+  const posCellRgb = blendRgbaOverRgb(bgRgb, posFillRgb, deltaFillAlpha);
+  const negCellRgb = blendRgbaOverRgb(bgRgb, negFillRgb, deltaFillAlpha);
+
+  const posDeltaTextColor = isWhiteCanvas
+    ? '#000000'
+    : pickContrastTextColor(posCellRgb, isLightCanvas ? '#065F46' : '#34D399');
+  const negDeltaTextColor = isWhiteCanvas
+    ? '#000000'
+    : pickContrastTextColor(negCellRgb, isLightCanvas ? '#7F1D1D' : '#FCA5A5');
 
   ctx.save();
 
@@ -300,7 +387,9 @@ export function renderOrderflowOverlay(
         if (y0 + h < 0 || y0 > conv.plotH - (showDeltaStrip ? 24 : 0)) continue;
 
         // Cell backdrop
-        ctx.fillStyle = isLightTheme ? 'rgba(248, 250, 252, 0.90)' : 'rgba(13, 17, 25, 0.84)';
+        ctx.fillStyle = isLightCanvas
+          ? 'rgba(248, 250, 252, 0.94)'
+          : 'rgba(13, 17, 25, 0.86)';
         ctx.fillRect(cx - halfBoxW, y0 + 0.5, cellBoxW, h - 1);
 
         // Bid (left) histogram bar growing leftwards from center divider
@@ -322,7 +411,9 @@ export function renderOrderflowOverlay(
         ctx.fillRect(cx, y0 + 1, askBarW, h - 2);
 
         // Center Bid|Ask separator
-        ctx.fillStyle = isLightTheme ? 'rgba(100, 116, 139, 0.35)' : 'rgba(148, 163, 184, 0.26)';
+        ctx.fillStyle = isLightCanvas
+          ? 'rgba(100, 116, 139, 0.35)'
+          : 'rgba(148, 163, 184, 0.26)';
         ctx.fillRect(cx - 0.5, y0 + 1, 1, h - 2);
 
         // Bid & Ask numbers
@@ -334,10 +425,14 @@ export function renderOrderflowOverlay(
           ctx.textAlign = 'right';
           ctx.fillStyle =
             lvl.imbalance === 'sell'
-              ? isLightTheme
-                ? '#B91C1C'
+              ? isWhiteCanvas
+                ? '#000000'
+                : isLightCanvas
+                ? '#991B1B'
                 : '#FF8A80'
-              : isLightTheme
+              : isWhiteCanvas
+              ? '#000000'
+              : isLightCanvas
               ? '#0F172A'
               : '#E2E8F0';
           ctx.fillText(bidStr, cx - 3, midY);
@@ -345,10 +440,14 @@ export function renderOrderflowOverlay(
           ctx.textAlign = 'left';
           ctx.fillStyle =
             lvl.imbalance === 'buy'
-              ? isLightTheme
-                ? '#047857'
+              ? isWhiteCanvas
+                ? '#000000'
+                : isLightCanvas
+                ? '#065F46'
                 : '#4ADE80'
-              : isLightTheme
+              : isWhiteCanvas
+              ? '#000000'
+              : isLightCanvas
               ? '#0F172A'
               : '#E2E8F0';
           ctx.fillText(askStr, cx + 3, midY);
@@ -358,6 +457,10 @@ export function renderOrderflowOverlay(
         if (lvl.isPoc) {
           ctx.strokeStyle = '#F59E0B';
           ctx.lineWidth = 1.25;
+          ctx.strokeRect(cx - halfBoxW, y0 + 0.5, cellBoxW, h - 1);
+        } else if (isWhiteCanvas) {
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+          ctx.lineWidth = 0.5;
           ctx.strokeRect(cx - halfBoxW, y0 + 0.5, cellBoxW, h - 1);
         }
       }
@@ -381,12 +484,16 @@ export function renderOrderflowOverlay(
       const deltaW = Math.min(68, Math.max(18, barSpacingPx * 0.78));
       const isPositiveDelta = profile.delta >= 0;
       ctx.fillStyle = isPositiveDelta
-        ? 'rgba(38, 166, 154, 0.22)'
-        : 'rgba(239, 83, 80, 0.22)';
+        ? `rgba(38, 166, 154, ${deltaFillAlpha})`
+        : `rgba(239, 83, 80, ${deltaFillAlpha})`;
       ctx.fillRect(cx - deltaW / 2, stripY, deltaW, 16);
 
       ctx.strokeStyle = isPositiveDelta
-        ? 'rgba(38, 166, 154, 0.5)'
+        ? isLightCanvas
+          ? 'rgba(13, 148, 136, 0.7)'
+          : 'rgba(38, 166, 154, 0.5)'
+        : isLightCanvas
+        ? 'rgba(220, 38, 38, 0.7)'
         : 'rgba(239, 83, 80, 0.5)';
       ctx.lineWidth = 0.75;
       ctx.strokeRect(cx - deltaW / 2, stripY, deltaW, 16);
@@ -395,13 +502,7 @@ export function renderOrderflowOverlay(
         ctx.font = '600 9.5px JetBrains Mono, monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillStyle = isPositiveDelta
-          ? isLightTheme
-            ? '#047857'
-            : '#34D399'
-          : isLightTheme
-          ? '#B91C1C'
-          : '#FCA5A5';
+        ctx.fillStyle = isPositiveDelta ? posDeltaTextColor : negDeltaTextColor;
         const sign = profile.delta >= 0 ? '+' : '';
         ctx.fillText(
           `${sign}${formatOrderflowCompact(profile.delta)}`,

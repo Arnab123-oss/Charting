@@ -69,8 +69,9 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
   onRemovePriceLevel,
   onClose,
 }) => {
+  const levelSymbol = activeChart?.symbol ?? activeSymbol;
   const symbolLevels = priceLevels.filter(
-    (l) => l.symbol.toUpperCase() === activeSymbol.toUpperCase()
+    (l) => l.symbol.toUpperCase() === levelSymbol.toUpperCase()
   );
 
   return (
