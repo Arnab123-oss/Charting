@@ -24,6 +24,7 @@ import {
   AssetClass,
   ChartDrawing,
   ChartInterval,
+  ChartSettings,
   ChartStyle,
   DrawingPoint,
   DrawingToolId,
@@ -37,9 +38,11 @@ import {
   CoordConverter,
   DragSession,
   getDrawingTypeLabel,
+  hexToRgba,
   hitTestDrawings,
   renderChartDrawing,
 } from '../utils/drawingGeometry';
+import { createChartTimeFormatters } from '../utils/chartSettings';
 import {
   computeBollingerBands,
   computeEMA,
@@ -52,6 +55,11 @@ import {
   getPricePrecision,
   INTERVAL_SECONDS,
 } from '../utils/indicators';
+import {
+  buildCandleOrderflowProfile,
+  formatOrderflowCompact,
+  renderOrderflowOverlay,
+} from '../utils/orderflow';
 
 interface TradingChartProps {
   symbol: string;
@@ -83,8 +91,10 @@ interface TradingChartProps {
   latestTick: LiveTickEvent | null;
   liveStreaming: boolean;
   loading: boolean;
+  settings: ChartSettings;
   onAddPriceLevel: (price: number) => void;
   onRequestSilentRefresh?: () => void;
+  focusDrawingRequest?: { id: string; nonce: number } | null;
 }
 
 interface CrosshairReadout {
@@ -95,52 +105,13 @@ interface CrosshairReadout {
   volume: number;
   change: number;
   changePercent: number;
+  buyVol: number;
+  sellVol: number;
+  delta: number;
+  pocPrice: number;
 }
 
-const QUICK_EDIT_COLORS = ['#26A69A', '#F59E0B', '#38BDF8', '#EF5350', '#E2E8F0'];
-
-const IST_TZ = 'Asia/Kolkata';
-const IST_YEAR_FMT = new Intl.DateTimeFormat('en-IN', { timeZone: IST_TZ, year: 'numeric' });
-const IST_MONTH_FMT = new Intl.DateTimeFormat('en-IN', { timeZone: IST_TZ, month: 'short' });
-const IST_DAY_FMT = new Intl.DateTimeFormat('en-IN', {
-  timeZone: IST_TZ,
-  day: 'numeric',
-  month: 'short',
-});
-const IST_TIME_FMT = new Intl.DateTimeFormat('en-GB', {
-  timeZone: IST_TZ,
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-});
-const IST_TIME_SEC_FMT = new Intl.DateTimeFormat('en-GB', {
-  timeZone: IST_TZ,
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hourCycle: 'h23',
-});
-const IST_CROSSHAIR_DATE_FMT = new Intl.DateTimeFormat('en-GB', {
-  timeZone: IST_TZ,
-  day: '2-digit',
-  month: 'short',
-  year: '2-digit',
-});
-const IST_CROSSHAIR_DATETIME_FMT = new Intl.DateTimeFormat('en-GB', {
-  timeZone: IST_TZ,
-  day: '2-digit',
-  month: 'short',
-  year: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-});
-const IST_SINCE_DATE_FMT = new Intl.DateTimeFormat('en-IN', {
-  timeZone: IST_TZ,
-  month: 'short',
-  day: 'numeric',
-  year: 'numeric',
-});
+const QUICK_EDIT_COLORS = ['#26A69A', '#2563EB', '#F59E0B', '#EF5350', '#E2E8F0'];
 
 function toDateFromChartTime(time: Time): Date | null {
   if (typeof time === 'number') return new Date(time * 1000);
@@ -155,6 +126,25 @@ function cloneDrawing(d: ChartDrawing): ChartDrawing {
   return {
     ...d,
     points: d.points.map((p) => ({ ...p })),
+  };
+}
+
+function buildReadout(c: OhlcvCandle): CrosshairReadout {
+  const change = c.close - c.open;
+  const changePercent = c.open > 0 ? (change / c.open) * 100 : 0;
+  const profile = buildCandleOrderflowProfile(c, 8);
+  return {
+    open: c.open,
+    high: c.high,
+    low: c.low,
+    close: c.close,
+    volume: c.volume,
+    change,
+    changePercent,
+    buyVol: profile.buyVol,
+    sellVol: profile.sellVol,
+    delta: profile.delta,
+    pocPrice: profile.pocPrice,
   };
 }
 
@@ -183,9 +173,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   latestTick,
   liveStreaming,
   loading,
+  settings,
   onAddPriceLevel,
   onRequestSilentRefresh,
+  focusDrawingRequest,
 }) => {
+  const isLightTheme = settings.theme === 'light';
+  const timeFmts = useMemo(() => createChartTimeFormatters(settings.timezone), [settings.timezone]);
+  const settingsRef = useRef(settings);
+  const timeFmtsRef = useRef(timeFmts);
+  settingsRef.current = settings;
+  timeFmtsRef.current = timeFmts;
+
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -202,6 +201,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const candleByTimeRef = useRef<Map<number, OhlcvCandle>>(new Map());
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const prevMarketKeyRef = useRef<string>('');
+  const prevOrderflowActiveRef = useRef<boolean>(activeIndicators.includes('orderflow'));
   const savedRangeRef = useRef<LogicalRange | null>(null);
   const livePriceRef = useRef<number | null>(null);
   const pointerDownPosRef = useRef<{
@@ -433,6 +433,22 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     ctx.rect(0, 0, conv.plotW, conv.plotH);
     ctx.clip();
 
+    if (activeIndicators.includes('orderflow') && chartRef.current) {
+      const vr = chartRef.current.timeScale().getVisibleLogicalRange();
+      if (vr) {
+        renderOrderflowOverlay(
+          ctx,
+          workingCandlesRef.current,
+          vr.from,
+          vr.to,
+          conv,
+          assetClass,
+          symbol,
+          isLightTheme
+        );
+      }
+    }
+
     const activeEdit = activeEditDrawingRef.current;
     const hoveredId = hoveredDrawingIdRef.current;
 
@@ -442,6 +458,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         isSelected: effective.id === selectedDrawingId,
         isHovered: effective.id === hoveredId && effective.id !== selectedDrawingId,
         isPreview: false,
+        isLightTheme,
       });
     }
 
@@ -453,7 +470,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         conv,
         assetClass,
         symbol,
-        { isSelected: false, isHovered: false, isPreview: true }
+        { isSelected: false, isHovered: false, isPreview: true, isLightTheme }
+      );
+    } else if ((activeTool === 'elliott' || activeTool === 'polyline') && draftPoints.length >= 1) {
+      const pts = hoverPoint ? [...draftPoints, hoverPoint] : draftPoints;
+      renderChartDrawing(
+        ctx,
+        { type: activeTool, points: pts, color: drawingColor },
+        conv,
+        assetClass,
+        symbol,
+        { isSelected: false, isHovered: false, isPreview: true, isLightTheme }
       );
     } else if (activeTool !== 'cursor' && hoverPoint) {
       if (activeTool === 'hline' || activeTool === 'vline') {
@@ -463,20 +490,24 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           conv,
           assetClass,
           symbol,
-          { isSelected: false, isHovered: false, isPreview: true }
+          { isSelected: false, isHovered: false, isPreview: true, isLightTheme }
         );
       } else if (draftPoints.length === 1) {
+        const ptB =
+          activeTool === 'hsegment'
+            ? { time: hoverPoint.time, price: draftPoints[0].price }
+            : hoverPoint;
         renderChartDrawing(
           ctx,
           {
             type: activeTool as Exclude<DrawingToolId, 'cursor'>,
-            points: [draftPoints[0], hoverPoint],
+            points: [draftPoints[0], ptB],
             color: drawingColor,
           },
           conv,
           assetClass,
           symbol,
-          { isSelected: false, isHovered: false, isPreview: true }
+          { isSelected: false, isHovered: false, isPreview: true, isLightTheme }
         );
       }
     }
@@ -490,9 +521,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     draftPoints,
     hoverPoint,
     brushPreview,
+    activeIndicators,
     getCoordConverter,
     assetClass,
     symbol,
+    isLightTheme,
   ]);
 
   const renderOverlayRef = useRef(renderOverlay);
@@ -505,6 +538,38 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   useEffect(() => {
     requestAnimationFrame(() => renderOverlayRef.current());
   }, [renderOverlay, liveReadout]);
+
+  // Center chart on a drawing when picked from Saved Layouts & Drawings
+  useEffect(() => {
+    if (!focusDrawingRequest) return;
+    const chart = chartRef.current;
+    const target = drawingsRef.current.find((d) => d.id === focusDrawingRequest.id);
+    const candlesCount = workingCandlesRef.current.length;
+    if (!chart || !target || target.points.length === 0 || candlesCount === 0) return;
+
+    const logicals = target.points
+      .map((p) => timeToLogical(p.time))
+      .filter((l): l is number => l !== null);
+    if (logicals.length === 0) return;
+
+    const minL = Math.min(...logicals);
+    const maxL = Math.max(...logicals);
+    const centerL = (minL + maxL) / 2;
+
+    const curRange = chart.timeScale().getVisibleLogicalRange();
+    const curSpan = curRange ? Math.max(40, curRange.to - curRange.from) : 180;
+    const targetSpan = Math.max(curSpan, (maxL - minL) * 1.8);
+    const nextRange: LogicalRange = {
+      from: (centerL - targetSpan / 2) as Logical,
+      to: (centerL + targetSpan / 2) as Logical,
+    };
+    savedRangeRef.current = nextRange;
+    chart.timeScale().setVisibleLogicalRange(nextRange);
+    requestAnimationFrame(() => {
+      syncPriceTagCoordinate();
+      renderOverlayRef.current();
+    });
+  }, [focusDrawingRequest, timeToLogical, syncPriceTagCoordinate]);
 
   // Clear drafts when tool or symbol changes
   useEffect(() => {
@@ -520,11 +585,38 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     hoveredDrawingIdRef.current = null;
   }, [activeTool, symbol]);
 
-  // Keyboard shortcuts: Esc to cancel drag/draft/tool, Delete/Backspace to remove selected drawing
+  const finishMultiPointDraft = useCallback(() => {
+    if (
+      (activeTool === 'elliott' || activeTool === 'polyline') &&
+      draftPoints.length >= 2
+    ) {
+      onAddDrawing({
+        id: `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        symbol,
+        type: activeTool,
+        points: draftPoints,
+        color: drawingColor,
+        createdAt: Date.now(),
+      });
+      setDraftPoints([]);
+      setHoverPoint(null);
+      drawStartPxRef.current = null;
+      onSelectTool('cursor');
+    }
+  }, [activeTool, draftPoints, symbol, drawingColor, onAddDrawing, onSelectTool]);
+
+  // Keyboard shortcuts: Esc to cancel, Enter to finish multi-point wave/path, Del to remove
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+        return;
+      }
+      if (e.key === 'Enter' && (activeTool === 'elliott' || activeTool === 'polyline')) {
+        if (draftPoints.length >= 2) {
+          e.preventDefault();
+          finishMultiPointDraft();
+        }
         return;
       }
       if (e.key === 'Escape') {
@@ -570,6 +662,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     draftPoints.length,
     pendingText,
     selectedDrawingId,
+    finishMultiPointDraft,
     onSelectTool,
     onSelectDrawing,
     onDeleteSelectedDrawing,
@@ -611,17 +704,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const last = cloned[cloned.length - 1];
     if (last) {
       livePriceRef.current = last.close;
-      const change = last.close - last.open;
-      const changePercent = last.open > 0 ? (change / last.open) * 100 : 0;
-      setLiveReadout({
-        open: last.open,
-        high: last.high,
-        low: last.low,
-        close: last.close,
-        volume: last.volume,
-        change,
-        changePercent,
-      });
+      setLiveReadout(buildReadout(last));
 
       const now = Math.floor(Date.now() / 1000);
       const step = INTERVAL_SECONDS[interval];
@@ -636,30 +719,34 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       setNextCloseTime(getCandleBucketBounds(Math.floor(Date.now() / 1000), interval).nextCloseTime);
     }
 
+    const curSettings = settingsRef.current;
+    const curLight = curSettings.theme === 'light';
+    const borderCol = curLight ? '#E2E8F0' : '#1F2937';
+
     const chart = createChart(el, {
       layout: {
-        background: { type: ColorType.Solid, color: '#0F131A' },
-        textColor: '#94A3B8',
+        background: { type: ColorType.Solid, color: curSettings.chartBgColor },
+        textColor: curSettings.axisTextColor,
         fontFamily: 'JetBrains Mono, ui-monospace, monospace',
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: '#1A202C' },
-        horzLines: { color: '#1A202C' },
+        vertLines: { visible: curSettings.gridVisible, color: curSettings.gridColor },
+        horzLines: { visible: curSettings.gridVisible, color: curSettings.gridColor },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
         vertLine: {
-          color: '#475569',
+          color: curSettings.crosshairColor,
           width: 1,
           style: LineStyle.Dashed,
-          labelBackgroundColor: '#1E293B',
+          labelBackgroundColor: curLight ? '#334155' : '#1E293B',
         },
         horzLine: {
-          color: '#475569',
+          color: curSettings.crosshairColor,
           width: 1,
           style: LineStyle.Dashed,
-          labelBackgroundColor: '#1E293B',
+          labelBackgroundColor: curLight ? '#334155' : '#1E293B',
         },
       },
       localization: {
@@ -667,22 +754,27 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         timeFormatter: (time: Time) => {
           const d = toDateFromChartTime(time);
           if (!d) return '';
+          const fmts = timeFmtsRef.current;
           if (interval === '1D' || interval === '1W') {
-            return IST_CROSSHAIR_DATE_FMT.format(d);
+            return fmts.crosshairDate.format(d);
           }
-          return `${IST_CROSSHAIR_DATETIME_FMT.format(d)} IST`;
+          return `${fmts.crosshairDateTime.format(d)} ${fmts.shortTag}`;
         },
       },
       rightPriceScale: {
-        borderColor: '#1F2937',
+        borderColor: borderCol,
         minimumWidth: 82,
         scaleMargins: {
           top: 0.08,
-          bottom: activeIndicators.includes('volume') ? 0.22 : 0.08,
+          bottom: activeIndicators.includes('volume')
+            ? 0.22
+            : activeIndicators.includes('orderflow')
+            ? 0.13
+            : 0.08,
         },
       },
       timeScale: {
-        borderColor: '#1F2937',
+        borderColor: borderCol,
         timeVisible: interval !== '1D' && interval !== '1W',
         secondsVisible: interval === '1m',
         rightOffset: 6,
@@ -690,19 +782,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
           const d = toDateFromChartTime(time);
           if (!d) return null;
+          const fmts = timeFmtsRef.current;
           switch (tickMarkType) {
             case TickMarkType.Year:
-              return IST_YEAR_FMT.format(d);
+              return fmts.year.format(d);
             case TickMarkType.Month:
-              return IST_MONTH_FMT.format(d);
+              return fmts.month.format(d);
             case TickMarkType.DayOfMonth:
-              return IST_DAY_FMT.format(d);
+              return fmts.day.format(d);
             case TickMarkType.Time:
-              return IST_TIME_FMT.format(d);
+              return fmts.time.format(d);
             case TickMarkType.TimeWithSeconds:
-              return IST_TIME_SEC_FMT.format(d);
+              return fmts.timeSec.format(d);
             default:
-              return IST_TIME_FMT.format(d);
+              return fmts.time.format(d);
           }
         },
       },
@@ -728,17 +821,24 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       minMove: Math.pow(10, -basePrecision),
     };
 
+    const isOrderflowEnabled = activeIndicators.includes('orderflow');
+
     let mainSeries: ISeriesApi<SeriesType>;
     if (chartStyle === 'candles') {
       mainSeries = chart.addSeries(CandlestickSeries, {
-        upColor: '#26A69A',
-        downColor: '#EF5350',
+        upColor: isOrderflowEnabled
+          ? hexToRgba(curSettings.upCandleColor, 0.3)
+          : curSettings.upCandleColor,
+        downColor: isOrderflowEnabled
+          ? hexToRgba(curSettings.downCandleColor, 0.3)
+          : curSettings.downCandleColor,
         borderVisible: false,
-        wickUpColor: '#26A69A',
-        wickDownColor: '#EF5350',
+        wickVisible: curSettings.showWicks,
+        wickUpColor: curSettings.wickUpColor,
+        wickDownColor: curSettings.wickDownColor,
         lastValueVisible: false,
-        priceLineVisible: true,
-        priceLineColor: '#26A69A',
+        priceLineVisible: curSettings.showPriceLine,
+        priceLineColor: curSettings.upCandleColor,
         priceLineStyle: LineStyle.Dotted,
         priceFormat,
       });
@@ -753,11 +853,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       );
     } else if (chartStyle === 'bars') {
       mainSeries = chart.addSeries(BarSeries, {
-        upColor: '#26A69A',
-        downColor: '#EF5350',
+        upColor: curSettings.upCandleColor,
+        downColor: curSettings.downCandleColor,
         lastValueVisible: false,
-        priceLineVisible: true,
-        priceLineColor: '#26A69A',
+        priceLineVisible: curSettings.showPriceLine,
+        priceLineColor: curSettings.upCandleColor,
         priceLineStyle: LineStyle.Dotted,
         priceFormat,
       });
@@ -827,7 +927,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         cloned.map((c) => ({
           time: c.time as UTCTimestamp,
           value: c.volume,
-          color: c.close >= c.open ? 'rgba(38, 166, 154, 0.35)' : 'rgba(239, 83, 80, 0.35)',
+          color:
+            c.close >= c.open
+              ? hexToRgba(curSettings.upCandleColor, 0.35)
+              : hexToRgba(curSettings.downCandleColor, 0.35),
         }))
       );
       volSeriesRef.current = volSeries;
@@ -945,13 +1048,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
 
-    // Show comfortable latest ~180 candles on initial open of deep history, or preserve user's panned range
+    // Show comfortable latest ~180 candles on initial open (or 24 when orderflow enabled), or preserve user's panned range
     const marketKey = `${symbol}:${interval}`;
+    const justEnabledOrderflow = isOrderflowEnabled && !prevOrderflowActiveRef.current;
+    prevOrderflowActiveRef.current = isOrderflowEnabled;
+
     if (prevMarketKeyRef.current !== marketKey || !savedRangeRef.current) {
-      if (cloned.length > 200) {
+      if (cloned.length > (isOrderflowEnabled ? 30 : 200)) {
+        const span = isOrderflowEnabled ? 24 : 180;
         chart.timeScale().setVisibleLogicalRange({
-          from: cloned.length - 180,
-          to: cloned.length + 6,
+          from: Math.max(0, cloned.length - span),
+          to: cloned.length + (isOrderflowEnabled ? 2 : 6),
         });
       } else {
         chart.timeScale().fitContent();
@@ -960,6 +1067,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       savedRangeRef.current = chart.timeScale().getVisibleLogicalRange();
       setIsScrolledLeft(false);
     } else if (cloned.length > 0) {
+      if (justEnabledOrderflow) {
+        const cur = savedRangeRef.current;
+        if (cur && cur.to - cur.from > 36) {
+          const endTo = Math.min(cloned.length + 2, cur.to);
+          savedRangeRef.current = {
+            from: Math.max(0, endTo - 24) as Logical,
+            to: endTo as Logical,
+          };
+        }
+      }
       chart.timeScale().setVisibleLogicalRange(savedRangeRef.current);
     }
 
@@ -973,17 +1090,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         setHoveredCandle(null);
         return;
       }
-      const change = match.close - match.open;
-      const changePercent = match.open > 0 ? (change / match.open) * 100 : 0;
-      setHoveredCandle({
-        open: match.open,
-        high: match.high,
-        low: match.low,
-        close: match.close,
-        volume: match.volume,
-        change,
-        changePercent,
-      });
+      setHoveredCandle(buildReadout(match));
     });
 
     const handleVisibleChange = (range: LogicalRange | null) => {
@@ -1066,6 +1173,108 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       rsiSeriesRef.current = null;
     };
   }, [candles, chartStyle, activeIndicators, interval, symbol, assetClass, syncPriceTagCoordinate]);
+
+  // Apply ChartSettings changes live without destroying or resetting scroll position
+  useEffect(() => {
+    const chart = chartRef.current;
+    const mainSeries = mainSeriesRef.current;
+    if (!chart || !mainSeries) return;
+
+    const borderCol = isLightTheme ? '#E2E8F0' : '#1F2937';
+    chart.applyOptions({
+      layout: {
+        background: { type: ColorType.Solid, color: settings.chartBgColor },
+        textColor: settings.axisTextColor,
+      },
+      grid: {
+        vertLines: { visible: settings.gridVisible, color: settings.gridColor },
+        horzLines: { visible: settings.gridVisible, color: settings.gridColor },
+      },
+      crosshair: {
+        vertLine: {
+          color: settings.crosshairColor,
+          labelBackgroundColor: isLightTheme ? '#334155' : '#1E293B',
+        },
+        horzLine: {
+          color: settings.crosshairColor,
+          labelBackgroundColor: isLightTheme ? '#334155' : '#1E293B',
+        },
+      },
+      rightPriceScale: { borderColor: borderCol },
+      timeScale: {
+        borderColor: borderCol,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
+          const d = toDateFromChartTime(time);
+          if (!d) return null;
+          switch (tickMarkType) {
+            case TickMarkType.Year:
+              return timeFmts.year.format(d);
+            case TickMarkType.Month:
+              return timeFmts.month.format(d);
+            case TickMarkType.DayOfMonth:
+              return timeFmts.day.format(d);
+            case TickMarkType.Time:
+              return timeFmts.time.format(d);
+            case TickMarkType.TimeWithSeconds:
+              return timeFmts.timeSec.format(d);
+            default:
+              return timeFmts.time.format(d);
+          }
+        },
+      },
+      localization: {
+        timeFormatter: (time: Time) => {
+          const d = toDateFromChartTime(time);
+          if (!d) return '';
+          if (interval === '1D' || interval === '1W') {
+            return timeFmts.crosshairDate.format(d);
+          }
+          return `${timeFmts.crosshairDateTime.format(d)} ${timeFmts.shortTag}`;
+        },
+      },
+    });
+
+    const isOrderflowEnabled = activeIndicators.includes('orderflow');
+    if (chartStyle === 'candles') {
+      mainSeries.applyOptions({
+        upColor: isOrderflowEnabled
+          ? hexToRgba(settings.upCandleColor, 0.3)
+          : settings.upCandleColor,
+        downColor: isOrderflowEnabled
+          ? hexToRgba(settings.downCandleColor, 0.3)
+          : settings.downCandleColor,
+        wickVisible: settings.showWicks,
+        wickUpColor: settings.wickUpColor,
+        wickDownColor: settings.wickDownColor,
+        priceLineVisible: settings.showPriceLine,
+      });
+    } else if (chartStyle === 'bars') {
+      mainSeries.applyOptions({
+        upColor: settings.upCandleColor,
+        downColor: settings.downCandleColor,
+        priceLineVisible: settings.showPriceLine,
+      });
+    } else {
+      mainSeries.applyOptions({
+        priceLineVisible: settings.showPriceLine,
+      });
+    }
+
+    if (volSeriesRef.current && workingCandlesRef.current.length > 0) {
+      volSeriesRef.current.setData(
+        workingCandlesRef.current.map((c) => ({
+          time: c.time as UTCTimestamp,
+          value: c.volume,
+          color:
+            c.close >= c.open
+              ? hexToRgba(settings.upCandleColor, 0.35)
+              : hexToRgba(settings.downCandleColor, 0.35),
+        }))
+      );
+    }
+
+    requestAnimationFrame(() => renderOverlayRef.current());
+  }, [settings, isLightTheme, timeFmts, chartStyle, activeIndicators, interval]);
 
   // Sync horizontal price lines independently without recreating the chart or moving scroll position
   useEffect(() => {
@@ -1151,7 +1360,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         merged.map((c) => ({
           time: c.time as UTCTimestamp,
           value: c.volume,
-          color: c.close >= c.open ? 'rgba(38, 166, 154, 0.35)' : 'rgba(239, 83, 80, 0.35)',
+          color:
+            c.close >= c.open
+              ? hexToRgba(settingsRef.current.upCandleColor, 0.35)
+              : hexToRgba(settingsRef.current.downCandleColor, 0.35),
         }))
       );
     }
@@ -1249,7 +1461,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         volSeriesRef.current.update({
           time: bar.time as UTCTimestamp,
           value: bar.volume,
-          color: up ? 'rgba(38, 166, 154, 0.35)' : 'rgba(239, 83, 80, 0.35)',
+          color: up
+            ? hexToRgba(settingsRef.current.upCandleColor, 0.35)
+            : hexToRgba(settingsRef.current.downCandleColor, 0.35),
         });
       }
       const tailSlice = list.length > 260 ? list.slice(-260) : list;
@@ -1281,6 +1495,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     let activeCandle: OhlcvCandle;
     let openedNewBar = false;
+    const hasDirectionalTick =
+      latestTick.tickDirection === 'up' || latestTick.tickDirection === 'down';
+    const isBuyTick =
+      latestTick.tickDirection === 'up' ||
+      (latestTick.tickDirection === 'flat' && latestTick.price >= last.close);
+
     if (elapsedSteps > 0 && isMarketActive && candidateTime > last.time) {
       // Fill any intermediate skipped bar timestamps sequentially before opening candidateTime
       for (let k = 1; k < elapsedSteps; k++) {
@@ -1291,6 +1511,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           low: last.close,
           close: last.close,
           volume: 0,
+          buyVol: 0,
+          sellVol: 0,
         };
         list.push(fillBar);
         pushSeriesPoint(fillBar);
@@ -1302,17 +1524,34 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         high: Math.max(last.close, latestTick.price),
         low: Math.min(last.close, latestTick.price),
         close: latestTick.price,
-        volume: 0,
+        volume: 1,
+        buyVol: isBuyTick ? 1 : 0,
+        sellVol: isBuyTick ? 0 : 1,
       };
       list.push(activeCandle);
       setNextCloseTime(candidateTime + step);
       openedNewBar = true;
     } else {
+      const prevTotals =
+        typeof last.buyVol === 'number' && typeof last.sellVol === 'number'
+          ? { buyVol: last.buyVol, sellVol: last.sellVol }
+          : {
+              buyVol: Math.round((last.volume || 0) * (last.close >= last.open ? 0.55 : 0.45)),
+              sellVol: Math.round((last.volume || 0) * (last.close >= last.open ? 0.45 : 0.55)),
+            };
+
+      const buyAdd = hasDirectionalTick && latestTick.tickDirection === 'up' ? 1 : 0;
+      const sellAdd = hasDirectionalTick && latestTick.tickDirection === 'down' ? 1 : 0;
+      const volAdd = buyAdd + sellAdd;
+
       activeCandle = {
         ...last,
         high: Math.max(last.high, latestTick.price),
         low: Math.min(last.low, latestTick.price),
         close: latestTick.price,
+        volume: (last.volume || 0) + volAdd,
+        buyVol: prevTotals.buyVol + buyAdd,
+        sellVol: prevTotals.sellVol + sellAdd,
       };
       list[list.length - 1] = activeCandle;
       if (isMarketActive && now < last.time + step) {
@@ -1325,7 +1564,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     livePriceRef.current = activeCandle.close;
 
     const isCandleUp = activeCandle.close >= activeCandle.open;
-    const activeColor = isCandleUp ? '#26A69A' : '#EF5350';
+    const activeColor = isCandleUp
+      ? settingsRef.current.upCandleColor
+      : settingsRef.current.downCandleColor;
     pushSeriesPoint(activeCandle);
     if (chartStyle === 'candles' || chartStyle === 'bars') {
       mainSeries.applyOptions({ priceLineColor: activeColor });
@@ -1335,17 +1576,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       chartRef.current.timeScale().scrollToRealTime();
     }
 
-    const change = activeCandle.close - activeCandle.open;
-    const changePercent = activeCandle.open > 0 ? (change / activeCandle.open) * 100 : 0;
-    setLiveReadout({
-      open: activeCandle.open,
-      high: activeCandle.high,
-      low: activeCandle.low,
-      close: activeCandle.close,
-      volume: activeCandle.volume,
-      change,
-      changePercent,
-    });
+    setLiveReadout(buildReadout(activeCandle));
 
     if (latestTick.tickDirection === 'up' || latestTick.tickDirection === 'down') {
       setTickPulse(latestTick.tickDirection);
@@ -1634,6 +1865,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         type: activeTool,
         points: [hit.point],
         color: drawingColor,
+        createdAt: Date.now(),
       });
       onSelectTool('cursor');
       return;
@@ -1652,19 +1884,46 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       return;
     }
 
-    // 2-point tools: trendline, ray, fib, rect (supports both drag-to-draw and 2-click placement)
+    if (activeTool === 'elliott' || activeTool === 'polyline') {
+      const next = [...draftPoints, hit.point];
+      if (activeTool === 'elliott' && next.length >= 6) {
+        onAddDrawing({
+          id: `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          symbol,
+          type: 'elliott',
+          points: next.slice(0, 6),
+          color: drawingColor,
+          createdAt: Date.now(),
+        });
+        setDraftPoints([]);
+        setHoverPoint(null);
+        drawStartPxRef.current = null;
+        onSelectTool('cursor');
+      } else {
+        setDraftPoints(next);
+        setHoverPoint(hit.point);
+      }
+      return;
+    }
+
+    // 2-point tools: trendline, hsegment, ray, measure, fib, rect
     if (draftPoints.length === 0) {
       drawStartPxRef.current = { x: hit.x, y: hit.y };
       setDraftPoints([hit.point]);
       setHoverPoint(hit.point);
       e.currentTarget.setPointerCapture(e.pointerId);
     } else {
+      const pointB =
+        activeTool === 'hsegment'
+          ? { time: hit.point.time, price: draftPoints[0].price }
+          : hit.point;
       onAddDrawing({
         id: `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         symbol,
         type: activeTool,
-        points: [draftPoints[0], hit.point],
+        points: [draftPoints[0], pointB],
         color: drawingColor,
+        createdAt: Date.now(),
       });
       setDraftPoints([]);
       setHoverPoint(null);
@@ -1710,6 +1969,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           type: 'brush',
           points: pts,
           color: drawingColor,
+          createdAt: Date.now(),
         });
         onSelectTool('cursor');
       }
@@ -1722,6 +1982,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       activeTool !== 'hline' &&
       activeTool !== 'vline' &&
       activeTool !== 'text' &&
+      activeTool !== 'elliott' &&
+      activeTool !== 'polyline' &&
       draftPoints.length === 1 &&
       drawStartPxRef.current
     ) {
@@ -1729,12 +1991,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const start = drawStartPxRef.current;
       drawStartPxRef.current = null;
       if (hit && Math.hypot(hit.x - start.x, hit.y - start.y) >= 8) {
+        const pointB =
+          activeTool === 'hsegment'
+            ? { time: hit.point.time, price: draftPoints[0].price }
+            : hit.point;
         onAddDrawing({
           id: `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           symbol,
           type: activeTool,
-          points: [draftPoints[0], hit.point],
+          points: [draftPoints[0], pointB],
           color: drawingColor,
+          createdAt: Date.now(),
         });
         setDraftPoints([]);
         setHoverPoint(null);
@@ -1760,6 +2027,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           points: [pendingText.point],
           color: drawingColor,
           text: trimmed,
+          createdAt: Date.now(),
         });
       }
     }
@@ -1805,12 +2073,26 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     if (!chart || len === 0) return;
     if (len > 200) {
       chart.timeScale().setVisibleLogicalRange({
-        from: len - 180,
-        to: len + 6,
+        from: len - (activeIndicators.includes('orderflow') ? 24 : 180),
+        to: len + (activeIndicators.includes('orderflow') ? 2 : 6),
       });
     } else {
       chart.timeScale().scrollToRealTime();
     }
+  };
+
+  const zoomToFootprintWindow = () => {
+    const chart = chartRef.current;
+    const len = workingCandlesRef.current.length;
+    if (!chart || len === 0) return;
+    const cur = chart.timeScale().getVisibleLogicalRange();
+    const endTo = cur && cur.to < len - 1 ? Math.min(len + 2, cur.to) : len + 2;
+    const nextRange: LogicalRange = {
+      from: Math.max(0, endTo - 24) as Logical,
+      to: endTo as Logical,
+    };
+    savedRangeRef.current = nextRange;
+    chart.timeScale().setVisibleLogicalRange(nextRange);
   };
 
   const selectedDrawing = useMemo(
@@ -1824,90 +2106,137 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const remainingSeconds = Math.max(0, nextCloseTime - nowSec);
   const countdownText = formatCountdown(remainingSeconds);
 
+  const mutedText = isLightTheme ? 'text-slate-500' : 'text-slate-400';
+  const upCol = settings.upCandleColor;
+  const downCol = settings.downCandleColor;
+  const quickBtnClass = isLightTheme
+    ? 'rounded border border-slate-200 bg-white/90 px-2 py-1 text-[11px] font-medium text-slate-700 shadow-xs transition-colors hover:border-teal-500/60 hover:text-slate-900'
+    : 'rounded border border-[#2A2E39] bg-[#131722]/90 px-2 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white';
+
   return (
-    <div className="relative flex h-full w-full flex-col bg-[#0F131A]">
+    <div
+      className="relative flex h-full w-full flex-col"
+      style={{ backgroundColor: settings.chartBgColor }}
+    >
       {/* Floating OHLCV + Candle Countdown Legend Bar */}
-      <div className="pointer-events-none absolute top-3 left-3 z-20 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md bg-[#0F131A]/85 px-2.5 py-1.5 backdrop-blur-xs">
+      <div
+        className={`pointer-events-none absolute top-3 left-3 z-20 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md px-2.5 py-1.5 backdrop-blur-xs ${
+          isLightTheme ? 'bg-white/88' : 'bg-[#0F131A]/85'
+        }`}
+      >
         <div className="flex items-center gap-2">
-          <span className="font-display text-xs font-semibold text-slate-100">
+          <span
+            className={`font-display text-xs font-semibold ${
+              isLightTheme ? 'text-slate-900' : 'text-slate-100'
+            }`}
+          >
             {displaySymbol} · {interval}
           </span>
           {liveStreaming && (
             <span
-              className={`inline-block h-1.5 w-1.5 rounded-full transition-transform ${
-                tickPulse === 'up'
-                  ? 'scale-125 bg-[#26A69A]'
-                  : tickPulse === 'down'
-                  ? 'scale-125 bg-[#EF5350]'
-                  : 'bg-teal-400/80'
-              }`}
+              className="inline-block h-1.5 w-1.5 rounded-full transition-transform"
+              style={{
+                backgroundColor:
+                  tickPulse === 'up'
+                    ? upCol
+                    : tickPulse === 'down'
+                    ? downCol
+                    : '#14B8A6',
+                transform: tickPulse ? 'scale(1.25)' : 'scale(1)',
+              }}
             />
           )}
         </div>
 
         {readout && (
           <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums">
-            <span className="text-slate-400">
+            <span className={mutedText}>
               O{' '}
-              <span className={isUp ? 'text-[#26A69A]' : 'text-[#EF5350]'}>
+              <span style={{ color: isUp ? upCol : downCol }}>
                 {formatMarketPrice(readout.open, assetClass, symbol)}
               </span>
             </span>
-            <span className="text-slate-400">
+            <span className={mutedText}>
               H{' '}
-              <span className={isUp ? 'text-[#26A69A]' : 'text-[#EF5350]'}>
+              <span style={{ color: isUp ? upCol : downCol }}>
                 {formatMarketPrice(readout.high, assetClass, symbol)}
               </span>
             </span>
-            <span className="text-slate-400">
+            <span className={mutedText}>
               L{' '}
-              <span className={isUp ? 'text-[#26A69A]' : 'text-[#EF5350]'}>
+              <span style={{ color: isUp ? upCol : downCol }}>
                 {formatMarketPrice(readout.low, assetClass, symbol)}
               </span>
             </span>
-            <span className="text-slate-400">
+            <span className={mutedText}>
               C{' '}
-              <span
-                className={`transition-colors ${
-                  tickPulse === 'up'
-                    ? 'text-[#34D399]'
-                    : tickPulse === 'down'
-                    ? 'text-[#F87171]'
-                    : isUp
-                    ? 'text-[#26A69A]'
-                    : 'text-[#EF5350]'
-                }`}
-              >
+              <span style={{ color: isUp ? upCol : downCol }}>
                 {formatMarketPrice(readout.close, assetClass, symbol)}
               </span>
             </span>
-            <span className={isUp ? 'text-[#26A69A]' : 'text-[#EF5350]'}>
+            <span style={{ color: isUp ? upCol : downCol }}>
               {readout.change >= 0 ? '+' : ''}
               {readout.changePercent.toFixed(2)}%
             </span>
             {readout.volume > 0 && (
-              <span className="text-slate-400">
-                Vol <span className="text-slate-200">{formatVolumeCompact(readout.volume)}</span>
+              <span className={mutedText}>
+                Vol{' '}
+                <span className={isLightTheme ? 'text-slate-800' : 'text-slate-200'}>
+                  {formatVolumeCompact(readout.volume)}
+                </span>
               </span>
             )}
-            <span className="text-slate-400">
-              Close <span className="font-semibold text-amber-300">{countdownText}</span>
-            </span>
+            {activeIndicators.includes('orderflow') && (
+              <>
+                <span className={mutedText}>
+                  Buy <span style={{ color: upCol }}>{formatOrderflowCompact(readout.buyVol)}</span>
+                </span>
+                <span className={mutedText}>
+                  Sell{' '}
+                  <span style={{ color: downCol }}>{formatOrderflowCompact(readout.sellVol)}</span>
+                </span>
+                <span className={mutedText}>
+                  Δ{' '}
+                  <span style={{ color: readout.delta >= 0 ? upCol : downCol }}>
+                    {readout.delta >= 0 ? '+' : ''}
+                    {formatOrderflowCompact(readout.delta)}
+                  </span>
+                </span>
+                <span className={mutedText}>
+                  POC{' '}
+                  <span className={isLightTheme ? 'text-amber-600' : 'text-amber-300'}>
+                    {formatMarketPrice(readout.pocPrice, assetClass, symbol)}
+                  </span>
+                </span>
+              </>
+            )}
+            {settings.showCountdown && (
+              <span className={mutedText}>
+                Close{' '}
+                <span
+                  className={`font-semibold ${
+                    isLightTheme ? 'text-amber-600' : 'text-amber-300'
+                  }`}
+                >
+                  {countdownText}
+                </span>
+              </span>
+            )}
             {oldestLoadedTime && (
-              <span className="hidden text-slate-500 xl:inline">
+              <span className={`hidden xl:inline ${mutedText}`}>
                 Since{' '}
-                <span className="text-slate-300">
-                  {IST_SINCE_DATE_FMT.format(new Date(oldestLoadedTime * 1000))}
+                <span className={isLightTheme ? 'text-slate-800' : 'text-slate-300'}>
+                  {timeFmts.sinceDate.format(new Date(oldestLoadedTime * 1000))}
                 </span>
               </span>
             )}
             {loadingMoreHistory && (
-              <span className="text-teal-300">Loading earlier bars...</span>
+              <span className="text-teal-500">Loading earlier bars...</span>
             )}
             {latestTick?.bid !== undefined && latestTick?.ask !== undefined && (
-              <span className="hidden text-slate-400 xl:inline">
+              <span className={`hidden xl:inline ${mutedText}`}>
                 B/A{' '}
-                <span className="text-slate-200">
+                <span className={isLightTheme ? 'text-slate-800' : 'text-slate-200'}>
                   {latestTick.bid.toFixed(precision)} / {latestTick.ask.toFixed(precision)}
                 </span>
               </span>
@@ -1918,48 +2247,94 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
       {/* Active Drawing Tool Hint */}
       {activeTool !== 'cursor' && (
-        <div className="pointer-events-none absolute top-3 right-24 z-20 rounded border border-teal-500/40 bg-[#131722]/90 px-2.5 py-1 text-[11px] font-medium text-teal-300">
-          {activeTool === 'brush'
-            ? 'Drag to draw · Esc for Cursor'
-            : draftPoints.length === 1
-            ? 'Release or click 2nd point to finish · Esc to cancel'
-            : activeTool === 'hline' || activeTool === 'vline' || activeTool === 'text'
-            ? 'Click chart to place · Esc for Cursor'
-            : 'Click & drag or click 2 points · Esc for Cursor'}
+        <div
+          className={`absolute top-3 right-24 z-20 flex items-center gap-2 rounded border px-2.5 py-1 text-[11px] font-medium ${
+            isLightTheme
+              ? 'border-teal-500/50 bg-white/95 text-teal-700 shadow-xs'
+              : 'border-teal-500/40 bg-[#131722]/90 text-teal-300'
+          }`}
+        >
+          <span className="pointer-events-none">
+            {activeTool === 'elliott'
+              ? draftPoints.length === 0
+                ? 'Click wave points (0) → (5) · Esc to cancel'
+                : `Point (${draftPoints.length}) of (5) · Double-click or Enter to finish`
+              : activeTool === 'polyline'
+              ? draftPoints.length === 0
+                ? 'Click points along path · Esc to cancel'
+                : `${draftPoints.length} points · Double-click or Enter to finish`
+              : activeTool === 'brush'
+              ? 'Drag to draw · Esc for Cursor'
+              : draftPoints.length === 1
+              ? 'Release or click point B to finish · Esc to cancel'
+              : activeTool === 'hline' || activeTool === 'vline' || activeTool === 'text'
+              ? 'Click chart to place · Esc for Cursor'
+              : activeTool === 'hsegment'
+              ? 'Drag or click A → B for horizontal segment · Esc for Cursor'
+              : activeTool === 'measure'
+              ? 'Drag or click A → B to measure pips · Esc for Cursor'
+              : activeTool === 'trendline'
+              ? 'Drag or click A → B to draw line · Esc for Cursor'
+              : 'Click & drag or click 2 points · Esc for Cursor'}
+          </span>
+          {(activeTool === 'elliott' || activeTool === 'polyline') && draftPoints.length >= 2 && (
+            <button
+              type="button"
+              onClick={finishMultiPointDraft}
+              className="rounded bg-teal-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-teal-500"
+            >
+              Finish
+            </button>
+          )}
         </div>
       )}
 
       {/* Selected Drawing Interactive Edit Bar */}
       {activeTool === 'cursor' && selectedDrawing && (
-        <div className="absolute top-3 right-24 z-20 flex items-center gap-2 rounded-md border border-[#2A2E39] bg-[#131722]/95 px-2.5 py-1.5 text-[11px] text-slate-200 shadow-lg backdrop-blur-xs">
-          <span className="whitespace-nowrap font-medium text-slate-300">
+        <div
+          className={`absolute top-3 right-24 z-20 flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-[11px] shadow-lg backdrop-blur-xs ${
+            isLightTheme
+              ? 'border-slate-200 bg-white/95 text-slate-800'
+              : 'border-[#2A2E39] bg-[#131722]/95 text-slate-200'
+          }`}
+        >
+          <span
+            className={`whitespace-nowrap font-medium ${
+              isLightTheme ? 'text-slate-700' : 'text-slate-300'
+            }`}
+          >
             {getDrawingTypeLabel(selectedDrawing.type)}
           </span>
 
-          <div className="h-3.5 w-px bg-[#2A2E39]" />
+          <div className={`h-3.5 w-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`} />
 
           {/* Color Switcher */}
           <div className="flex items-center gap-1">
-            {QUICK_EDIT_COLORS.map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                onClick={() => onUpdateDrawing({ ...selectedDrawing, color: hex })}
-                title="Change drawing color"
-                aria-label={`Color ${hex}`}
-                className={`h-3 w-3 rounded-full transition-transform ${
-                  selectedDrawing.color === hex
-                    ? 'scale-125 ring-1 ring-white ring-offset-1 ring-offset-[#131722]'
-                    : 'opacity-75 hover:opacity-100'
-                }`}
-                style={{ backgroundColor: hex }}
-              />
-            ))}
+            {QUICK_EDIT_COLORS.map((hex) => {
+              const displayHex = isLightTheme && hex === '#E2E8F0' ? '#0F172A' : hex;
+              return (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => onUpdateDrawing({ ...selectedDrawing, color: hex })}
+                  title="Change drawing color"
+                  aria-label={`Color ${hex}`}
+                  className={`h-3 w-3 rounded-full transition-transform ${
+                    selectedDrawing.color === hex
+                      ? isLightTheme
+                        ? 'scale-125 ring-1 ring-slate-900 ring-offset-1 ring-offset-white'
+                        : 'scale-125 ring-1 ring-white ring-offset-1 ring-offset-[#131722]'
+                      : 'opacity-75 hover:opacity-100'
+                  }`}
+                  style={{ backgroundColor: displayHex }}
+                />
+              );
+            })}
           </div>
 
-          {selectedDrawing.type !== 'text' && (
+          {selectedDrawing.type !== 'text' && selectedDrawing.type !== 'measure' && (
             <>
-              <div className="h-3.5 w-px bg-[#2A2E39]" />
+              <div className={`h-3.5 w-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`} />
 
               {/* Stroke Width */}
               <div className="flex items-center gap-0.5">
@@ -1979,7 +2354,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                       title={`Thickness ${idx + 1}px`}
                       className={`rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
                         isMatch
-                          ? 'bg-[#2A2E39] text-white'
+                          ? isLightTheme
+                            ? 'bg-slate-200 text-slate-900'
+                            : 'bg-[#2A2E39] text-white'
+                          : isLightTheme
+                          ? 'text-slate-500 hover:text-slate-900'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
@@ -2000,7 +2379,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 }
                 className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                   selectedDrawing.lineStyle === 'dashed'
-                    ? 'bg-[#2A2E39] text-teal-300'
+                    ? isLightTheme
+                      ? 'bg-teal-50 text-teal-700'
+                      : 'bg-[#2A2E39] text-teal-300'
+                    : isLightTheme
+                    ? 'text-slate-500 hover:text-slate-900'
                     : 'text-slate-400 hover:text-white'
                 }`}
                 title="Toggle Solid / Dashed line"
@@ -2021,7 +2404,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               }
               className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                 selectedDrawing.extendRight
-                  ? 'bg-teal-500/20 text-teal-300'
+                  ? isLightTheme
+                    ? 'bg-teal-50 text-teal-700'
+                    : 'bg-teal-500/20 text-teal-300'
+                  : isLightTheme
+                  ? 'text-slate-500 hover:text-slate-900'
                   : 'text-slate-400 hover:text-white'
               }`}
               title="Extend trend line endlessly right"
@@ -2034,7 +2421,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             <button
               type="button"
               onClick={handleEditSelectedText}
-              className="inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium text-teal-300 hover:bg-[#1E222D]"
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium text-teal-500 hover:bg-teal-500/10"
               title="Edit text note (or double-click text on chart)"
             >
               <Edit3 className="h-3 w-3" />
@@ -2042,12 +2429,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             </button>
           )}
 
-          <div className="h-3.5 w-px bg-[#2A2E39]" />
+          <div className={`h-3.5 w-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`} />
 
           <button
             type="button"
             onClick={handleDuplicateSelected}
-            className="rounded p-1 text-slate-400 transition-colors hover:bg-[#1E222D] hover:text-white"
+            className={`rounded p-1 transition-colors ${
+              isLightTheme
+                ? 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                : 'text-slate-400 hover:bg-[#1E222D] hover:text-white'
+            }`}
             title="Duplicate drawing"
             aria-label="Duplicate drawing"
           >
@@ -2057,7 +2448,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           <button
             type="button"
             onClick={onDeleteSelectedDrawing}
-            className="rounded p-1 text-red-400 transition-colors hover:bg-red-500/15 hover:text-red-300"
+            className="rounded p-1 text-red-500 transition-colors hover:bg-red-500/15"
             title="Delete drawing (Del)"
             aria-label="Delete drawing"
           >
@@ -2071,14 +2462,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         <div
           className="pointer-events-none absolute right-0.5 z-20 flex min-w-[78px] flex-col items-end rounded-l px-1.5 py-0.5 font-mono leading-tight text-white shadow-sm tabular-nums"
           style={{
-            top: `${Math.round(priceTagY - 12)}px`,
-            backgroundColor: isLiveCandleUp ? '#26A69A' : '#EF5350',
+            top: `${Math.round(priceTagY - (settings.showCountdown ? 12 : 8))}px`,
+            backgroundColor: isLiveCandleUp ? upCol : downCol,
           }}
         >
           <span className="text-[11px] font-semibold">
             {formatMarketPrice(liveReadout.close, assetClass, symbol)}
           </span>
-          <span className="text-[10px] font-medium text-white/95">{countdownText}</span>
+          {settings.showCountdown && (
+            <span className="text-[10px] font-medium text-white/95">{countdownText}</span>
+          )}
         </div>
       )}
 
@@ -2088,7 +2481,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           <button
             type="button"
             onClick={jumpToLatestWindow}
-            className="rounded border border-teal-500/50 bg-[#131722]/95 px-2 py-1 text-[11px] font-medium text-teal-300 transition-colors hover:border-teal-400 hover:text-white"
+            className={`rounded border px-2 py-1 text-[11px] font-medium transition-colors ${
+              isLightTheme
+                ? 'border-teal-500 bg-white/95 text-teal-700 hover:bg-teal-50'
+                : 'border-teal-500/50 bg-[#131722]/95 text-teal-300 hover:border-teal-400 hover:text-white'
+            }`}
             title="Jump back to latest live candle"
           >
             Latest →
@@ -2098,22 +2495,36 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           <button
             type="button"
             onClick={() => onAddPriceLevel(liveReadout.close)}
-            className="rounded border border-[#2A2E39] bg-[#131722]/90 px-2 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-teal-500/60 hover:text-white"
+            className={quickBtnClass}
             title="Pin a horizontal reference line at current price"
           >
             + Pin Level
           </button>
         )}
+        {activeIndicators.includes('orderflow') && (
+          <button
+            type="button"
+            onClick={zoomToFootprintWindow}
+            className={`rounded border px-2 py-1 text-[11px] font-medium transition-colors ${
+              isLightTheme
+                ? 'border-amber-500/60 bg-white/95 text-amber-700 hover:bg-amber-50'
+                : 'border-amber-500/40 bg-[#131722]/90 text-amber-300 hover:border-amber-400 hover:text-white'
+            }`}
+            title="Zoom in to inspect Bid × Ask footprint numbers inside candles"
+          >
+            Footprint Zoom
+          </button>
+        )}
         <button
           type="button"
           onClick={() => chartRef.current?.timeScale().fitContent()}
-          className="rounded border border-[#2A2E39] bg-[#131722]/90 px-2 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
+          className={quickBtnClass}
           title="Fit all loaded historical candles"
         >
           Fit All
         </button>
-        <span className="pointer-events-none select-none pl-1 font-mono text-[11px] text-slate-400">
-          IST (UTC+5:30)
+        <span className={`pointer-events-none select-none pl-1 font-mono text-[11px] ${mutedText}`}>
+          {timeFmts.badgeText}
         </span>
       </div>
 
@@ -2149,11 +2560,27 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             onPointerDown={handleDrawPointerDown}
             onPointerMove={handleDrawPointerMove}
             onPointerUp={handleDrawPointerUp}
+            onDoubleClick={(e) => {
+              if (
+                (activeTool === 'elliott' || activeTool === 'polyline') &&
+                draftPoints.length >= 2
+              ) {
+                e.preventDefault();
+                finishMultiPointDraft();
+              }
+            }}
             onPointerLeave={() => {
               if (!isBrushingRef.current) setHoverPoint(null);
             }}
             onContextMenu={(e) => {
               e.preventDefault();
+              if (
+                (activeTool === 'elliott' || activeTool === 'polyline') &&
+                draftPoints.length >= 2
+              ) {
+                finishMultiPointDraft();
+                return;
+              }
               setDraftPoints([]);
               setHoverPoint(null);
               drawStartPxRef.current = null;
@@ -2166,7 +2593,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       {/* Floating Inline Text Annotation Input */}
       {pendingText && (
         <div
-          className="absolute z-30 flex items-center gap-1.5 rounded-md border border-[#2A2E39] bg-[#131722] p-1.5 shadow-lg"
+          className={`absolute z-30 flex items-center gap-1.5 rounded-md border p-1.5 shadow-lg ${
+            isLightTheme
+              ? 'border-slate-200 bg-white'
+              : 'border-[#2A2E39] bg-[#131722]'
+          }`}
           style={{
             left: `${Math.max(12, Math.min(pendingText.x, (containerRef.current?.clientWidth ?? 400) - 260))}px`,
             top: `${Math.max(48, Math.min(pendingText.y - 16, (containerRef.current?.clientHeight ?? 400) - 60))}px`,
@@ -2187,7 +2618,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               }
             }}
             placeholder="Chart note..."
-            className="w-40 rounded border border-[#2A2E39] bg-[#0B0E14] px-2 py-1 text-xs text-white placeholder-slate-500 focus:border-teal-500 focus:outline-none"
+            className={`w-40 rounded border px-2 py-1 text-xs focus:border-teal-500 focus:outline-none ${
+              isLightTheme
+                ? 'border-slate-200 bg-slate-50 text-slate-900 placeholder-slate-400'
+                : 'border-[#2A2E39] bg-[#0B0E14] text-white placeholder-slate-500'
+            }`}
           />
           <button
             type="button"
@@ -2200,8 +2635,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       )}
 
       {loading && candles.length === 0 && (
-        <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#0F131A]/80">
-          <span className="font-mono text-xs text-slate-400">
+        <div
+          className={`absolute inset-0 z-30 flex items-center justify-center ${
+            isLightTheme ? 'bg-white/85' : 'bg-[#0F131A]/80'
+          }`}
+        >
+          <span className={`font-mono text-xs ${mutedText}`}>
             Fetching live {displaySymbol} market candles...
           </span>
         </div>

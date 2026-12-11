@@ -6,6 +6,7 @@ interface SymbolSearchModalProps {
   isOpen: boolean;
   onClose: () => void;
   watchlistSymbols: string[];
+  isLightTheme?: boolean;
   onSelectSymbol: (symbol: string) => void;
   onAddToWatchlist: (symbol: string) => void;
 }
@@ -22,6 +23,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
   isOpen,
   onClose,
   watchlistSymbols,
+  isLightTheme = false,
   onSelectSymbol,
   onAddToWatchlist,
 }) => {
@@ -69,9 +71,22 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="symbol-search-title"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="w-full max-w-2xl overflow-hidden rounded-xl border border-[#2A2E39] bg-[#131722] shadow-2xl">
-        <div className="flex items-center gap-3 border-b border-[#2A2E39] px-4 py-3">
+      <div
+        className={`w-full max-w-2xl overflow-hidden rounded-xl border shadow-2xl ${
+          isLightTheme
+            ? 'border-slate-200 bg-white text-slate-900'
+            : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+        }`}
+      >
+        <div
+          className={`flex items-center gap-3 border-b px-4 py-3 ${
+            isLightTheme ? 'border-slate-200' : 'border-[#2A2E39]'
+          }`}
+        >
           <Search className="h-4 w-4 shrink-0 text-slate-400" />
           <input
             id="symbol-search-title"
@@ -80,19 +95,29 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search any asset: XAUUSD, BTC, EURUSD, USDINR, WTI, AAPL, RELIANCE.NS..."
-            className="flex-1 bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none"
+            className={`flex-1 bg-transparent text-sm placeholder-slate-400 focus:outline-none ${
+              isLightTheme ? 'text-slate-900' : 'text-slate-100'
+            }`}
           />
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md p-1.5 text-slate-400 hover:bg-[#1E222D] hover:text-white"
+            className={`rounded-md p-1.5 ${
+              isLightTheme
+                ? 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                : 'text-slate-400 hover:bg-[#1E222D] hover:text-white'
+            }`}
             aria-label="Close symbol search"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="border-b border-[#2A2E39] px-4 py-2.5">
+        <div
+          className={`border-b px-4 py-2.5 ${
+            isLightTheme ? 'border-slate-200' : 'border-[#2A2E39]'
+          }`}
+        >
           <div className="flex flex-wrap items-center gap-1.5">
             {FILTER_TABS.map((tab) => (
               <button
@@ -102,6 +127,8 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
                 className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                   assetFilter === tab.id
                     ? 'bg-teal-600 text-white'
+                    : isLightTheme
+                    ? 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                     : 'text-slate-400 hover:bg-[#1E222D] hover:text-slate-200'
                 }`}
               >
@@ -111,7 +138,11 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
           </div>
         </div>
 
-        <div className="max-h-96 divide-y divide-[#1E222D] overflow-y-auto">
+        <div
+          className={`max-h-96 divide-y overflow-y-auto ${
+            isLightTheme ? 'divide-slate-100' : 'divide-[#1E222D]'
+          }`}
+        >
           {loading && filtered.length === 0 ? (
             <div className="px-5 py-8 text-center font-mono text-xs text-slate-500">
               Searching live markets...
@@ -128,7 +159,9 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
               return (
                 <div
                   key={item.symbol}
-                  className="flex items-center justify-between gap-3 px-4 py-2.5 hover:bg-[#1E222D]"
+                  className={`flex items-center justify-between gap-3 px-4 py-2.5 ${
+                    isLightTheme ? 'hover:bg-slate-50' : 'hover:bg-[#1E222D]'
+                  }`}
                 >
                   <button
                     type="button"
@@ -140,16 +173,26 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2.5">
-                        <span className="font-mono text-sm font-semibold text-white">
+                        <span
+                          className={`font-mono text-sm font-semibold ${
+                            isLightTheme ? 'text-slate-900' : 'text-white'
+                          }`}
+                        >
                           {item.displaySymbol}
                         </span>
-                        <span className="text-xs text-slate-500">·</span>
-                        <span className="truncate text-xs text-slate-300">{item.name}</span>
+                        <span className="text-xs text-slate-400">·</span>
+                        <span
+                          className={`truncate text-xs ${
+                            isLightTheme ? 'text-slate-600' : 'text-slate-300'
+                          }`}
+                        >
+                          {item.name}
+                        </span>
                       </div>
                     </div>
                     <div className="shrink-0 text-right font-mono text-[11px] text-slate-500">
                       <span className="capitalize">{item.assetClass}</span>
-                      <span className="mx-1.5 text-slate-600">·</span>
+                      <span className="mx-1.5 text-slate-400">·</span>
                       <span>{item.exchange}</span>
                     </div>
                   </button>
@@ -158,7 +201,11 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
                     type="button"
                     disabled={inWatchlist}
                     onClick={() => onAddToWatchlist(item.symbol)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded border border-[#2A2E39] px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-teal-500/60 hover:text-white disabled:opacity-40"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-40 ${
+                      isLightTheme
+                        ? 'border-slate-200 text-slate-700 hover:border-teal-500 hover:text-slate-900'
+                        : 'border-[#2A2E39] text-slate-300 hover:border-teal-500/60 hover:text-white'
+                    }`}
                     title={inWatchlist ? 'Already in watchlist' : 'Add to watchlist'}
                   >
                     <Plus className="h-3 w-3" />

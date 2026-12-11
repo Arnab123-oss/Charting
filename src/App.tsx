@@ -3,19 +3,25 @@ import {
   Activity,
   BarChart2,
   CandlestickChart,
+  Layers,
   LineChart,
-  PanelRight,
+  PanelRightClose,
+  PanelRightOpen,
   RefreshCw,
   Search,
+  Settings,
   TrendingUp,
 } from 'lucide-react';
+import { ChartSettingsModal } from './components/ChartSettingsModal';
 import { DrawingToolbar } from './components/DrawingToolbar';
+import { SavedLayoutsDrawer } from './components/SavedLayoutsDrawer';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
 import { TradingChart } from './components/TradingChart';
 import { WatchlistPanel } from './components/WatchlistPanel';
 import {
   ChartDrawing,
   ChartInterval,
+  ChartSettings,
   ChartStyle,
   DrawingToolId,
   HorizontalPriceLevel,
@@ -24,8 +30,14 @@ import {
   MarketChartPayload,
   MarketHistoryPayload,
   OhlcvCandle,
+  SavedChartLayout,
   WatchlistQuote,
 } from './types/market';
+import {
+  CHART_SETTINGS_STORAGE_KEY,
+  DEFAULT_CHART_SETTINGS,
+  loadSavedChartSettings,
+} from './utils/chartSettings';
 import { formatMarketPrice } from './utils/indicators';
 
 const DEFAULT_WATCHLIST = [
@@ -66,6 +78,7 @@ const INDICATORS: { id: IndicatorId; label: string }[] = [
   { id: 'sma50', label: 'SMA 50' },
   { id: 'bb', label: 'BB(20)' },
   { id: 'rsi', label: 'RSI(14)' },
+  { id: 'orderflow', label: 'Orderflow' },
 ];
 
 export default function App() {
@@ -141,7 +154,38 @@ export default function App() {
   } | null>(null);
 
   const [searchOpen, setSearchOpen] = useState(false);
-  const [mobileWatchlistOpen, setMobileWatchlistOpen] = useState(false);
+  const [watchlistOpen, setWatchlistOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('ledgerline_watchlist_open_v1');
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+    } catch {
+      // ignore
+    }
+    return typeof window !== 'undefined' ? window.innerWidth >= 1024 : true;
+  });
+  const [layoutsOpen, setLayoutsOpen] = useState(false);
+  const [savedLayouts, setSavedLayouts] = useState<SavedChartLayout[]>(() => {
+    try {
+      const saved = localStorage.getItem('ledgerline_layouts_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Fallback empty
+    }
+    return [];
+  });
+  const [chartSettings, setChartSettings] = useState<ChartSettings>(() =>
+    loadSavedChartSettings()
+  );
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [focusDrawingRequest, setFocusDrawingRequest] = useState<{
+    id: string;
+    nonce: number;
+  } | null>(null);
 
   const chartCacheRef = useRef<
     Map<string, { data: MarketChartPayload; cachedAt: number }>
@@ -159,6 +203,22 @@ export default function App() {
 
   useEffect(() => {
     try {
+      localStorage.setItem('ledgerline_watchlist_open_v1', String(watchlistOpen));
+    } catch {
+      // ignore storage errors
+    }
+  }, [watchlistOpen]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ledgerline_layouts_v1', JSON.stringify(savedLayouts));
+    } catch {
+      // ignore storage errors
+    }
+  }, [savedLayouts]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem('ledgerline_levels_v1', JSON.stringify(priceLevels));
     } catch {
       // ignore storage errors
@@ -172,6 +232,21 @@ export default function App() {
       // ignore storage errors
     }
   }, [drawings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CHART_SETTINGS_STORAGE_KEY, JSON.stringify(chartSettings));
+    } catch {
+      // ignore storage errors
+    }
+    const isLight = chartSettings.theme === 'light';
+    document.documentElement.classList.toggle('dark', !isLight);
+    document.documentElement.style.backgroundColor = isLight
+      ? '#F8FAFC'
+      : chartSettings.theme === 'midnight'
+      ? '#05080F'
+      : '#0B0E14';
+  }, [chartSettings]);
 
   // Keyboard shortcut Cmd/Ctrl+K for Symbol Search
   useEffect(() => {
@@ -477,6 +552,135 @@ export default function App() {
     [selectedDrawingId]
   );
 
+  const handleSaveLayout = useCallback(
+    (name: string) => {
+      const targetSymbol = chartData?.symbol ?? activeSymbol;
+      const clonedDrawings = activeDrawings.map((d) => ({
+        ...d,
+        points: d.points.map((p) => ({ ...p })),
+      }));
+      const clonedLevels = activePriceLevels.map((l) => ({ ...l }));
+      const newLayout: SavedChartLayout = {
+        id: `lay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        symbol: targetSymbol,
+        displaySymbol: chartData?.displaySymbol ?? activeSymbol,
+        interval,
+        chartStyle,
+        activeIndicators: [...activeIndicators],
+        drawings: clonedDrawings,
+        priceLevels: clonedLevels,
+        settings: { ...chartSettings },
+        savedAt: Date.now(),
+      };
+      setSavedLayouts((prev) => [newLayout, ...prev]);
+    },
+    [
+      chartData?.symbol,
+      chartData?.displaySymbol,
+      activeSymbol,
+      interval,
+      chartStyle,
+      activeIndicators,
+      activeDrawings,
+      activePriceLevels,
+      chartSettings,
+    ]
+  );
+
+  const handleUpdateLayout = useCallback(
+    (layoutId: string) => {
+      const targetSymbol = chartData?.symbol ?? activeSymbol;
+      const clonedDrawings = activeDrawings.map((d) => ({
+        ...d,
+        points: d.points.map((p) => ({ ...p })),
+      }));
+      const clonedLevels = activePriceLevels.map((l) => ({ ...l }));
+      setSavedLayouts((prev) =>
+        prev.map((lay) =>
+          lay.id === layoutId
+            ? {
+                ...lay,
+                symbol: targetSymbol,
+                displaySymbol: chartData?.displaySymbol ?? activeSymbol,
+                interval,
+                chartStyle,
+                activeIndicators: [...activeIndicators],
+                drawings: clonedDrawings,
+                priceLevels: clonedLevels,
+                settings: { ...chartSettings },
+                savedAt: Date.now(),
+              }
+            : lay
+        )
+      );
+    },
+    [
+      chartData?.symbol,
+      chartData?.displaySymbol,
+      activeSymbol,
+      interval,
+      chartStyle,
+      activeIndicators,
+      activeDrawings,
+      activePriceLevels,
+      chartSettings,
+    ]
+  );
+
+  const handleLoadLayout = useCallback((layout: SavedChartLayout) => {
+    const restoredDrawings = layout.drawings.map((d) => ({
+      ...d,
+      symbol: layout.symbol,
+      points: d.points.map((p) => ({ ...p })),
+    }));
+    const restoredLevels = layout.priceLevels.map((l) => ({
+      ...l,
+      symbol: layout.symbol,
+    }));
+
+    setDrawings((prev) => [
+      ...prev.filter((d) => d.symbol.toUpperCase() !== layout.symbol.toUpperCase()),
+      ...restoredDrawings,
+    ]);
+    setPriceLevels((prev) => [
+      ...prev.filter((l) => l.symbol.toUpperCase() !== layout.symbol.toUpperCase()),
+      ...restoredLevels,
+    ]);
+    setActiveSymbol(layout.symbol);
+    setIntervalState(layout.interval);
+    setChartStyle(layout.chartStyle);
+    setActiveIndicators([...layout.activeIndicators]);
+    if (layout.settings) {
+      setChartSettings({ ...DEFAULT_CHART_SETTINGS, ...layout.settings });
+    }
+    setActiveTool('cursor');
+    setSelectedDrawingId(null);
+  }, []);
+
+  const handleDeleteLayout = useCallback((layoutId: string) => {
+    setSavedLayouts((prev) => prev.filter((l) => l.id !== layoutId));
+  }, []);
+
+  const handleSelectAndFocusDrawing = useCallback((d: ChartDrawing) => {
+    setActiveTool('cursor');
+    setSelectedDrawingId(d.id);
+    setFocusDrawingRequest((prev) => ({
+      id: d.id,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  }, []);
+
+  const handleDeleteDrawingById = useCallback(
+    (drawingId: string) => {
+      setDrawings((prev) => prev.filter((d) => d.id !== drawingId));
+      if (selectedDrawingId === drawingId) {
+        setSelectedDrawingId(null);
+      }
+    },
+    [selectedDrawingId]
+  );
+
   const displayPrice =
     liveQuoteOverride &&
     chartData &&
@@ -493,15 +697,47 @@ export default function App() {
       : chartData?.changePercent ?? 0;
   const isPositive = displayChange >= 0;
 
+  const isLightTheme = chartSettings.theme === 'light';
+  const isMidnightTheme = chartSettings.theme === 'midnight';
+  const shellBg = isLightTheme
+    ? 'bg-slate-50 text-slate-900'
+    : isMidnightTheme
+    ? 'bg-[#05080F] text-slate-100'
+    : 'bg-[#0B0E14] text-slate-100';
+  const chromeBg = isLightTheme
+    ? 'border-slate-200 bg-white'
+    : isMidnightTheme
+    ? 'border-[#182235] bg-[#0B101B]'
+    : 'border-[#2A2E39] bg-[#131722]';
+  const segmentBg = isLightTheme
+    ? 'bg-slate-100'
+    : isMidnightTheme
+    ? 'bg-[#05080F]'
+    : 'bg-[#0B0E14]';
+  const activeTabClass = isLightTheme
+    ? 'bg-white text-slate-900 shadow-xs'
+    : 'bg-[#2A2E39] text-white';
+  const inactiveTabClass = isLightTheme
+    ? 'text-slate-600 hover:text-slate-900'
+    : 'text-slate-400 hover:text-slate-200';
+  const borderBtnIdle = isLightTheme
+    ? 'border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900'
+    : 'border-[#2A2E39] text-slate-300 hover:border-slate-500 hover:text-white';
+  const activeAccentBtn = isLightTheme
+    ? 'border-teal-600/40 bg-teal-50 text-teal-700'
+    : 'border-teal-500/50 bg-teal-500/15 text-teal-300';
+
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0B0E14] text-slate-100">
+    <div className={`flex h-screen flex-col overflow-hidden ${shellBg}`}>
       {/* Top Bar Contract: 3 clean zones separated by gap-8 */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-[#2A2E39] bg-[#131722] px-4 sm:px-6">
+      <header
+        className={`flex h-14 shrink-0 items-center justify-between gap-8 border-b px-4 sm:px-6 ${chromeBg}`}
+      >
         {/* Zone 1: Single-line Brand Wordmark */}
         <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
           <svg
             viewBox="0 0 24 24"
-            className="h-5 w-5 text-teal-400"
+            className={`h-5 w-5 ${isLightTheme ? 'text-teal-600' : 'text-teal-400'}`}
             fill="none"
             stroke="currentColor"
             strokeWidth="2.2"
@@ -509,13 +745,21 @@ export default function App() {
           >
             <path d="M5 17V9M10 17V5M15 17v-6M20 17V7" strokeLinecap="round" />
           </svg>
-          <span className="font-display text-base font-bold tracking-tight text-white">
+          <span
+            className={`font-display text-base font-bold tracking-tight ${
+              isLightTheme ? 'text-slate-900' : 'text-white'
+            }`}
+          >
             Ledgerline
           </span>
         </div>
 
         {/* Zone 2: Clean single-line Market Quick Links */}
-        <nav className="hidden items-center gap-6 text-xs font-medium text-slate-400 md:flex">
+        <nav
+          className={`hidden items-center gap-6 text-xs font-medium md:flex ${
+            isLightTheme ? 'text-slate-500' : 'text-slate-400'
+          }`}
+        >
           {QUICK_MARKETS.map((item) => {
             const isActive = activeSymbol.toUpperCase() === item.symbol.toUpperCase();
             return (
@@ -523,8 +767,14 @@ export default function App() {
                 key={item.symbol}
                 type="button"
                 onClick={() => setActiveSymbol(item.symbol)}
-                className={`whitespace-nowrap shrink-0 transition-colors hover:text-white ${
-                  isActive ? 'text-white underline decoration-teal-400 underline-offset-8' : ''
+                className={`whitespace-nowrap shrink-0 transition-colors ${
+                  isLightTheme ? 'hover:text-slate-900' : 'hover:text-white'
+                } ${
+                  isActive
+                    ? `${
+                        isLightTheme ? 'text-slate-900 decoration-teal-600' : 'text-white decoration-teal-400'
+                      } underline underline-offset-8`
+                    : ''
                 }`}
               >
                 {item.label}
@@ -533,7 +783,7 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: 1 Primary Action Button */}
+        {/* Zone 3: Primary Action Button */}
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
@@ -551,19 +801,31 @@ export default function App() {
         {/* Left / Center Chart Area */}
         <div className="flex min-w-0 flex-1 flex-col">
           {/* Chart Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2A2E39] bg-[#131722] px-4 py-2">
+          <div
+            className={`flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2 ${chromeBg}`}
+          >
             {/* Active Asset Ticker & Live Quote */}
             <div className="flex flex-wrap items-center gap-4">
               <button
                 type="button"
                 onClick={() => setSearchOpen(true)}
-                className="flex items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-[#1E222D]"
+                className={`flex items-center gap-2 rounded-md px-2 py-1 text-left transition-colors ${
+                  isLightTheme ? 'hover:bg-slate-100' : 'hover:bg-[#1E222D]'
+                }`}
                 title="Click to switch asset"
               >
-                <span className="font-display text-sm font-bold text-white">
+                <span
+                  className={`font-display text-sm font-bold ${
+                    isLightTheme ? 'text-slate-900' : 'text-white'
+                  }`}
+                >
                   {chartData?.displaySymbol ?? activeSymbol}
                 </span>
-                <span className="hidden text-xs text-slate-400 sm:inline">
+                <span
+                  className={`hidden text-xs sm:inline ${
+                    isLightTheme ? 'text-slate-500' : 'text-slate-400'
+                  }`}
+                >
                   {chartData?.name ?? ''}
                 </span>
               </button>
@@ -571,20 +833,27 @@ export default function App() {
               {chartData && (
                 <div className="flex items-baseline gap-2.5 font-mono tabular-nums">
                   <span
-                    className={`text-base font-semibold transition-colors ${
-                      liveQuoteOverride?.direction === 'up'
-                        ? 'text-[#26A69A]'
-                        : liveQuoteOverride?.direction === 'down'
-                        ? 'text-[#EF5350]'
-                        : 'text-white'
-                    }`}
+                    className="text-base font-semibold transition-colors"
+                    style={{
+                      color:
+                        liveQuoteOverride?.direction === 'up'
+                          ? chartSettings.upCandleColor
+                          : liveQuoteOverride?.direction === 'down'
+                          ? chartSettings.downCandleColor
+                          : isLightTheme
+                          ? '#0F172A'
+                          : '#FFFFFF',
+                    }}
                   >
                     {formatMarketPrice(displayPrice, chartData.assetClass, chartData.symbol)}
                   </span>
                   <span
-                    className={`text-xs font-medium ${
-                      isPositive ? 'text-[#26A69A]' : 'text-[#EF5350]'
-                    }`}
+                    className="text-xs font-medium"
+                    style={{
+                      color: isPositive
+                        ? chartSettings.upCandleColor
+                        : chartSettings.downCandleColor,
+                    }}
                   >
                     {isPositive ? '+' : ''}
                     {formatMarketPrice(displayChange, chartData.assetClass, chartData.symbol)} (
@@ -598,16 +867,14 @@ export default function App() {
             {/* Timeframes, Styles, Indicators & Live Controls */}
             <div className="flex flex-wrap items-center gap-2">
               {/* Timeframes */}
-              <div className="flex items-center rounded-md bg-[#0B0E14] p-0.5">
+              <div className={`flex items-center rounded-md p-0.5 ${segmentBg}`}>
                 {INTERVALS.map((tf) => (
                   <button
                     key={tf}
                     type="button"
                     onClick={() => setIntervalState(tf)}
                     className={`whitespace-nowrap rounded px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
-                      interval === tf
-                        ? 'bg-[#2A2E39] text-white'
-                        : 'text-slate-400 hover:text-slate-200'
+                      interval === tf ? activeTabClass : inactiveTabClass
                     }`}
                   >
                     {tf}
@@ -616,7 +883,7 @@ export default function App() {
               </div>
 
               {/* Chart Style */}
-              <div className="hidden items-center rounded-md bg-[#0B0E14] p-0.5 sm:flex">
+              <div className={`hidden items-center rounded-md p-0.5 sm:flex ${segmentBg}`}>
                 {CHART_STYLES.map((style) => {
                   const Icon = style.icon;
                   return (
@@ -626,9 +893,7 @@ export default function App() {
                       onClick={() => setChartStyle(style.id)}
                       title={style.label}
                       className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-medium transition-colors ${
-                        chartStyle === style.id
-                          ? 'bg-[#2A2E39] text-white'
-                          : 'text-slate-400 hover:text-slate-200'
+                        chartStyle === style.id ? activeTabClass : inactiveTabClass
                       }`}
                     >
                       <Icon className="h-3.5 w-3.5" />
@@ -648,9 +913,7 @@ export default function App() {
                       type="button"
                       onClick={() => toggleIndicator(ind.id)}
                       className={`whitespace-nowrap rounded border px-2 py-1 text-[11px] font-medium transition-colors ${
-                        active
-                          ? 'border-teal-500/60 bg-teal-500/15 text-teal-300'
-                          : 'border-[#2A2E39] text-slate-400 hover:text-slate-200'
+                        active ? activeAccentBtn : borderBtnIdle
                       }`}
                     >
                       {ind.label}
@@ -665,8 +928,10 @@ export default function App() {
                 onClick={() => setLiveStreaming((v) => !v)}
                 className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                   liveStreaming
-                    ? 'border-[#26A69A]/50 bg-[#26A69A]/15 text-[#26A69A]'
-                    : 'border-[#2A2E39] text-slate-400 hover:text-white'
+                    ? isLightTheme
+                      ? 'border-emerald-600/35 bg-emerald-50 text-emerald-700'
+                      : 'border-[#26A69A]/50 bg-[#26A69A]/15 text-[#26A69A]'
+                    : borderBtnIdle
                 }`}
                 title="Toggle real-time tick-by-tick market stream"
               >
@@ -676,23 +941,58 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={() => setLayoutsOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  layoutsOpen ? activeAccentBtn : borderBtnIdle
+                }`}
+                title="Save layout and inspect previous drawings"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span>
+                  Save Layout{savedLayouts.length > 0 ? ` (${savedLayouts.length})` : ''}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                aria-label="Open Chart Settings"
+                title="Chart Settings (Layout Theme, Candle Colors, Time Zone)"
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  settingsOpen ? activeAccentBtn : borderBtnIdle
+                }`}
+              >
+                <Settings className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">Settings</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   fetchActiveChart(false);
                   fetchWatchlistQuotes();
                 }}
                 aria-label="Refresh chart data"
-                className="rounded border border-[#2A2E39] p-1.5 text-slate-400 hover:text-white"
+                className={`rounded border p-1.5 transition-colors ${borderBtnIdle}`}
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${chartLoading ? 'animate-spin' : ''}`} />
               </button>
 
               <button
                 type="button"
-                onClick={() => setMobileWatchlistOpen((v) => !v)}
-                aria-label="Toggle watchlist"
-                className="rounded border border-[#2A2E39] p-1.5 text-slate-400 hover:text-white lg:hidden"
+                onClick={() => setWatchlistOpen((v) => !v)}
+                aria-label={watchlistOpen ? 'Close Market Watchlist' : 'Open Market Watchlist'}
+                title={watchlistOpen ? 'Close Market Watchlist' : 'Open Market Watchlist'}
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  watchlistOpen ? activeAccentBtn : borderBtnIdle
+                }`}
               >
-                <PanelRight className="h-3.5 w-3.5" />
+                {watchlistOpen ? (
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                ) : (
+                  <PanelRightOpen className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden sm:inline">Watchlist</span>
               </button>
             </div>
           </div>
@@ -707,6 +1007,7 @@ export default function App() {
                 activeDrawings.some((d) => d.id === selectedDrawingId)
               }
               drawingCount={activeDrawings.length}
+              isLightTheme={isLightTheme}
               onSelectTool={(tool) => {
                 setActiveTool(tool);
                 if (tool !== 'cursor') setSelectedDrawingId(null);
@@ -719,11 +1020,11 @@ export default function App() {
             <div className="relative min-w-0 flex-1">
               {chartError && !chartData ? (
                 <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-                  <p className="text-sm font-medium text-red-400">{chartError}</p>
+                  <p className="text-sm font-medium text-red-500">{chartError}</p>
                   <button
                     type="button"
                     onClick={() => fetchActiveChart(false)}
-                    className="mt-3 rounded-lg border border-[#2A2E39] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-[#1E222D]"
+                    className={`mt-3 rounded-lg border px-4 py-2 text-xs font-medium ${borderBtnIdle}`}
                   >
                     Retry Live Feed
                   </button>
@@ -742,6 +1043,7 @@ export default function App() {
                   activeTool={activeTool}
                   drawingColor={drawingColor}
                   selectedDrawingId={selectedDrawingId}
+                  settings={chartSettings}
                   hasMoreHistory={hasMoreHistory}
                   loadingMoreHistory={loadingMoreHistory}
                   olderCandlesBatch={olderCandlesBatch}
@@ -756,30 +1058,58 @@ export default function App() {
                   loading={chartLoading}
                   onAddPriceLevel={handleAddPriceLevel}
                   onRequestSilentRefresh={handleRequestSilentRefresh}
+                  focusDrawingRequest={focusDrawingRequest}
                 />
               )}
+
+              <SavedLayoutsDrawer
+                isOpen={layoutsOpen}
+                activeSymbol={activeDisplaySymbol}
+                displaySymbol={chartData?.displaySymbol ?? activeSymbol}
+                assetClass={chartData?.assetClass ?? 'commodity'}
+                interval={interval}
+                timezone={chartSettings.timezone}
+                isLightTheme={isLightTheme}
+                drawings={activeDrawings}
+                priceLevels={activePriceLevels}
+                selectedDrawingId={selectedDrawingId}
+                layouts={savedLayouts}
+                onClose={() => setLayoutsOpen(false)}
+                onSaveLayout={handleSaveLayout}
+                onLoadLayout={handleLoadLayout}
+                onUpdateLayout={handleUpdateLayout}
+                onDeleteLayout={handleDeleteLayout}
+                onSelectAndFocusDrawing={handleSelectAndFocusDrawing}
+                onDeleteDrawing={handleDeleteDrawingById}
+              />
             </div>
           </div>
         </div>
 
         {/* Desktop Watchlist Sidebar */}
-        <div className="hidden lg:flex">
-          <WatchlistPanel
-            quotes={quotes}
-            activeSymbol={chartData?.symbol ?? activeSymbol}
-            activeChart={chartData}
-            priceLevels={priceLevels}
-            onSelectSymbol={(sym) => setActiveSymbol(sym)}
-            onRemoveFromWatchlist={handleRemoveFromWatchlist}
-            onOpenSearch={() => setSearchOpen(true)}
-            onRemovePriceLevel={(id) =>
-              setPriceLevels((prev) => prev.filter((l) => l.id !== id))
-            }
-          />
-        </div>
+        {watchlistOpen && (
+          <div className="hidden lg:flex">
+            <WatchlistPanel
+              quotes={quotes}
+              activeSymbol={chartData?.symbol ?? activeSymbol}
+              activeChart={chartData}
+              priceLevels={priceLevels}
+              isLightTheme={isLightTheme}
+              upColor={chartSettings.upCandleColor}
+              downColor={chartSettings.downCandleColor}
+              onSelectSymbol={(sym) => setActiveSymbol(sym)}
+              onRemoveFromWatchlist={handleRemoveFromWatchlist}
+              onOpenSearch={() => setSearchOpen(true)}
+              onRemovePriceLevel={(id) =>
+                setPriceLevels((prev) => prev.filter((l) => l.id !== id))
+              }
+              onClose={() => setWatchlistOpen(false)}
+            />
+          </div>
+        )}
 
         {/* Mobile Watchlist Slide-over */}
-        {mobileWatchlistOpen && (
+        {watchlistOpen && (
           <div className="fixed inset-0 z-40 flex justify-end bg-black/60 lg:hidden">
             <div className="h-full w-80 max-w-full">
               <WatchlistPanel
@@ -787,18 +1117,22 @@ export default function App() {
                 activeSymbol={chartData?.symbol ?? activeSymbol}
                 activeChart={chartData}
                 priceLevels={priceLevels}
+                isLightTheme={isLightTheme}
+                upColor={chartSettings.upCandleColor}
+                downColor={chartSettings.downCandleColor}
                 onSelectSymbol={(sym) => {
                   setActiveSymbol(sym);
-                  setMobileWatchlistOpen(false);
+                  setWatchlistOpen(false);
                 }}
                 onRemoveFromWatchlist={handleRemoveFromWatchlist}
                 onOpenSearch={() => {
-                  setMobileWatchlistOpen(false);
+                  setWatchlistOpen(false);
                   setSearchOpen(true);
                 }}
                 onRemovePriceLevel={(id) =>
                   setPriceLevels((prev) => prev.filter((l) => l.id !== id))
                 }
+                onClose={() => setWatchlistOpen(false)}
               />
             </div>
           </div>
@@ -808,10 +1142,20 @@ export default function App() {
       {/* Symbol Search Dialog */}
       <SymbolSearchModal
         isOpen={searchOpen}
+        isLightTheme={isLightTheme}
         onClose={() => setSearchOpen(false)}
         watchlistSymbols={watchlist}
         onSelectSymbol={(sym) => setActiveSymbol(sym)}
         onAddToWatchlist={handleAddToWatchlist}
+      />
+
+      {/* Chart Settings Modal */}
+      <ChartSettingsModal
+        isOpen={settingsOpen}
+        settings={chartSettings}
+        onChange={setChartSettings}
+        onReset={() => setChartSettings(DEFAULT_CHART_SETTINGS)}
+        onClose={() => setSettingsOpen(false)}
       />
     </div>
   );

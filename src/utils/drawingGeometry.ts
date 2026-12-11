@@ -1,11 +1,10 @@
 import { AssetClass, ChartDrawing, DrawingPoint } from '../types/market';
-import { formatMarketPrice } from './indicators';
+import { formatDurationCompact, formatMarketPrice, getPipConfig } from './indicators';
 
 export const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
 
 export type HandleKind =
-  | 'p0'
-  | 'p1'
+  | `p${number}`
   | 'center'
   | 'tl'
   | 'tr'
@@ -69,12 +68,20 @@ export function getDrawingTypeLabel(type: ChartDrawing['type']): string {
   switch (type) {
     case 'trendline':
       return 'Trend Line';
+    case 'hsegment':
+      return 'Horizontal A → B';
     case 'ray':
       return 'Extended Ray';
     case 'hline':
-      return 'Horizontal Line';
+      return 'Full Horizontal Line';
     case 'vline':
       return 'Vertical Line';
+    case 'elliott':
+      return 'Elliott Wave (0-5)';
+    case 'polyline':
+      return 'Multi-Point Path';
+    case 'measure':
+      return 'Measure Scale';
     case 'fib':
       return 'Fibonacci';
     case 'rect':
@@ -119,7 +126,20 @@ export function getDrawingHandles(
     return [{ id: 'center', x, y: Math.max(40, plotH * 0.5), cursor: 'ew-resize' }];
   }
 
-  if ((drawing.type === 'trendline' || drawing.type === 'ray') && drawing.points.length >= 2) {
+  if (drawing.type === 'hsegment' && drawing.points.length >= 2) {
+    const x0 = timeToX(drawing.points[0].time);
+    const x1 = timeToX(drawing.points[1].time);
+    const y = priceToY(drawing.points[0].price);
+    const out: DrawingHandle[] = [];
+    if (x0 !== null && y !== null) out.push({ id: 'p0', x: x0, y, cursor: 'ew-resize' });
+    if (x1 !== null && y !== null) out.push({ id: 'p1', x: x1, y, cursor: 'ew-resize' });
+    return out;
+  }
+
+  if (
+    (drawing.type === 'trendline' || drawing.type === 'ray' || drawing.type === 'measure') &&
+    drawing.points.length >= 2
+  ) {
     const x0 = timeToX(drawing.points[0].time);
     const y0 = priceToY(drawing.points[0].price);
     const x1 = timeToX(drawing.points[1].time);
@@ -127,6 +147,18 @@ export function getDrawingHandles(
     const out: DrawingHandle[] = [];
     if (x0 !== null && y0 !== null) out.push({ id: 'p0', x: x0, y: y0, cursor: 'grab' });
     if (x1 !== null && y1 !== null) out.push({ id: 'p1', x: x1, y: y1, cursor: 'grab' });
+    return out;
+  }
+
+  if ((drawing.type === 'elliott' || drawing.type === 'polyline') && drawing.points.length >= 2) {
+    const out: DrawingHandle[] = [];
+    drawing.points.forEach((pt, idx) => {
+      const x = timeToX(pt.time);
+      const y = priceToY(pt.price);
+      if (x !== null && y !== null) {
+        out.push({ id: `p${idx}`, x, y, cursor: 'grab' });
+      }
+    });
     return out;
   }
 
@@ -250,6 +282,27 @@ export function hitTestDrawings(
       if (x !== null && Math.abs(px - x) <= threshold) {
         return { drawing: d, kind: 'body', cursor: 'ew-resize' };
       }
+    } else if (d.type === 'hsegment' && d.points.length >= 2) {
+      const x1 = timeToX(d.points[0].time);
+      const x2 = timeToX(d.points[1].time);
+      const y = priceToY(d.points[0].price);
+      if (x1 !== null && x2 !== null && y !== null) {
+        if (distToSegment(px, py, x1, y, x2, y) <= threshold) {
+          return { drawing: d, kind: 'body', cursor: 'move' };
+        }
+      }
+    } else if ((d.type === 'elliott' || d.type === 'polyline') && d.points.length >= 2) {
+      for (let j = 1; j < d.points.length; j++) {
+        const x1 = timeToX(d.points[j - 1].time);
+        const y1 = priceToY(d.points[j - 1].price);
+        const x2 = timeToX(d.points[j].time);
+        const y2 = priceToY(d.points[j].price);
+        if (x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
+          if (distToSegment(px, py, x1, y1, x2, y2) <= threshold) {
+            return { drawing: d, kind: 'body', cursor: 'move' };
+          }
+        }
+      }
     } else if (d.type === 'trendline' && d.points.length >= 2) {
       const x1 = timeToX(d.points[0].time);
       const y1 = priceToY(d.points[0].price);
@@ -286,7 +339,7 @@ export function hitTestDrawings(
           }
         }
       }
-    } else if (d.type === 'rect' && d.points.length >= 2) {
+    } else if ((d.type === 'rect' || d.type === 'measure') && d.points.length >= 2) {
       const x1 = timeToX(d.points[0].time);
       const y1 = priceToY(d.points[0].price);
       const x2 = timeToX(d.points[1].time);
@@ -296,6 +349,9 @@ export function hitTestDrawings(
         const maxX = Math.max(x1, x2);
         const minY = Math.min(y1, y2);
         const maxY = Math.max(y1, y2);
+        if (d.type === 'measure' && distToSegment(px, py, x1, y1, x2, y2) <= threshold) {
+          return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: false };
+        }
         const onLeftOrRight =
           (Math.abs(px - minX) <= threshold || Math.abs(px - maxX) <= threshold) &&
           py >= minY - threshold &&
@@ -440,7 +496,32 @@ export function applyDrawingDrag(
     };
   }
 
-  if ((orig.type === 'trendline' || orig.type === 'ray') && orig.points.length >= 2) {
+  if (orig.type === 'hsegment' && orig.points.length >= 2) {
+    const linePrice = orig.points[0].price;
+    const nextPts = [
+      { time: orig.points[0].time, price: linePrice },
+      { time: orig.points[1].time, price: linePrice },
+    ];
+    if (h === 'p0') {
+      nextPts[0] = { time: curPoint.time, price: linePrice };
+    } else if (h === 'p1') {
+      nextPts[1] = { time: curPoint.time, price: linePrice };
+    }
+    return { ...orig, points: nextPts };
+  }
+
+  if ((orig.type === 'elliott' || orig.type === 'polyline') && h.startsWith('p')) {
+    const idx = Number.parseInt(h.slice(1), 10);
+    if (Number.isFinite(idx) && idx >= 0 && idx < orig.points.length) {
+      const nextPts = orig.points.map((pt, i) => (i === idx ? curPoint : pt));
+      return { ...orig, points: nextPts };
+    }
+  }
+
+  if (
+    (orig.type === 'trendline' || orig.type === 'ray' || orig.type === 'measure') &&
+    orig.points.length >= 2
+  ) {
     const nextPts = [...orig.points];
     if (h === 'p0') {
       const anchor = orig.points[1];
@@ -549,14 +630,17 @@ export function renderChartDrawing(
   conv: CoordConverter,
   assetClass: AssetClass,
   symbol: string,
-  options: { isSelected: boolean; isHovered: boolean; isPreview: boolean }
+  options: { isSelected: boolean; isHovered: boolean; isPreview: boolean; isLightTheme?: boolean }
 ) {
   const { timeToX, priceToY, plotW, plotH } = conv;
-  const { isSelected, isHovered, isPreview } = options;
+  const { isSelected, isHovered, isPreview, isLightTheme = false } = options;
+
+  const drawColor =
+    isLightTheme && item.color.toUpperCase() === '#E2E8F0' ? '#0F172A' : item.color;
 
   ctx.save();
-  ctx.strokeStyle = item.color;
-  ctx.fillStyle = item.color;
+  ctx.strokeStyle = drawColor;
+  ctx.fillStyle = drawColor;
   const baseWidth = item.lineWidth ?? 1.75;
   ctx.lineWidth = isSelected ? Math.max(baseWidth + 0.5, 2.25) : isHovered ? baseWidth + 0.4 : baseWidth;
 
@@ -583,10 +667,34 @@ export function renderChartDrawing(
       const label = formatMarketPrice(item.points[0].price, assetClass, symbol);
       ctx.font = '600 10px JetBrains Mono, monospace';
       const tw = ctx.measureText(label).width + 10;
-      ctx.fillStyle = item.color;
+      ctx.fillStyle = drawColor;
       ctx.fillRect(plotW - tw - 4, y - 9, tw, 17);
-      ctx.fillStyle = '#0B0E14';
+      ctx.fillStyle = isLightTheme ? '#FFFFFF' : '#0B0E14';
       ctx.fillText(label, plotW - tw + 1, y + 3);
+    }
+  } else if (item.type === 'hsegment' && item.points.length >= 2) {
+    const x0 = timeToX(item.points[0].time);
+    const x1 = timeToX(item.points[1].time);
+    const y = priceToY(item.points[0].price);
+    if (x0 !== null && x1 !== null && y !== null) {
+      ctx.beginPath();
+      ctx.moveTo(x0, y);
+      ctx.lineTo(x1, y);
+      ctx.stroke();
+
+      if (isSelected || isHovered || isPreview) {
+        const label = formatMarketPrice(item.points[0].price, assetClass, symbol);
+        ctx.font = '600 10px JetBrains Mono, monospace';
+        const tw = ctx.measureText(label).width + 10;
+        const bx = Math.min(plotW - tw - 4, Math.max(4, Math.max(x0, x1) + 6));
+        ctx.fillStyle = isLightTheme ? 'rgba(255,255,255,0.94)' : 'rgba(15,19,26,0.92)';
+        ctx.fillRect(bx, y - 9, tw, 17);
+        ctx.strokeStyle = drawColor;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx, y - 9, tw, 17);
+        ctx.fillStyle = drawColor;
+        ctx.fillText(label, bx + 5, y + 3);
+      }
     }
   } else if (item.type === 'vline' && item.points[0]) {
     const x = timeToX(item.points[0].time);
@@ -596,6 +704,52 @@ export function renderChartDrawing(
       ctx.lineTo(x, plotH);
       ctx.stroke();
     }
+  } else if (item.type === 'elliott' && pts.length >= 1) {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (pts.length >= 2) {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      ctx.stroke();
+    }
+
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.font = '600 13px Plus Jakarta Sans, DM Sans, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = drawColor;
+
+    for (let i = 0; i < pts.length; i++) {
+      const cur = pts[i];
+      const prev = i > 0 ? pts[i - 1] : null;
+      const next = i < pts.length - 1 ? pts[i + 1] : null;
+
+      let placeAbove = true;
+      if (prev && next) {
+        // Screen Y grows downward: smaller Y = higher price peak
+        placeAbove = cur.y <= prev.y && cur.y <= next.y ? true : cur.y >= prev.y && cur.y >= next.y ? false : cur.y <= prev.y;
+      } else if (next) {
+        placeAbove = cur.y <= next.y;
+      } else if (prev) {
+        placeAbove = cur.y <= prev.y;
+      }
+
+      const labelY = placeAbove ? Math.max(14, cur.y - 11) : Math.min(plotH - 6, cur.y + 18);
+      ctx.fillText(`(${i})`, cur.x, labelY);
+    }
+    ctx.restore();
+  } else if (item.type === 'polyline' && pts.length >= 2) {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    ctx.stroke();
   } else if (item.type === 'trendline' && pts.length >= 2) {
     ctx.beginPath();
     ctx.moveTo(pts[0].x, pts[0].y);
@@ -632,6 +786,121 @@ export function renderChartDrawing(
     ctx.fillStyle = hexToRgba(item.color, isSelected ? 0.18 : 0.13);
     ctx.fillRect(rx, ry, rw, rh);
     ctx.strokeRect(rx, ry, rw, rh);
+  } else if (item.type === 'measure' && item.points.length >= 2 && pts.length >= 2) {
+    const pA = item.points[0];
+    const pB = item.points[1];
+    const priceDiff = pB.price - pA.price;
+    const isBull = priceDiff >= 0;
+    const accent =
+      item.color === '#26A69A' || item.color === '#EF5350'
+        ? isBull
+          ? '#26A69A'
+          : '#EF5350'
+        : item.color;
+
+    const rx = Math.min(pts[0].x, pts[1].x);
+    const ry = Math.min(pts[0].y, pts[1].y);
+    const rw = Math.abs(pts[1].x - pts[0].x);
+    const rh = Math.abs(pts[1].y - pts[0].y);
+
+    // Translucent range fill + crisp border
+    ctx.fillStyle = hexToRgba(accent, isSelected ? 0.19 : 0.13);
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.strokeStyle = hexToRgba(accent, isSelected ? 0.95 : 0.75);
+    ctx.lineWidth = isSelected ? 1.5 : 1;
+    ctx.strokeRect(rx, ry, rw, rh);
+
+    // Dashed A -> B direct diagonal
+    ctx.save();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = isSelected ? 1.75 : 1.35;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    ctx.lineTo(pts[1].x, pts[1].y);
+    ctx.stroke();
+    ctx.restore();
+
+    // Directional axis arrows inside the box when wide/tall enough
+    ctx.save();
+    ctx.strokeStyle = hexToRgba(accent, 0.85);
+    ctx.fillStyle = hexToRgba(accent, 0.9);
+    ctx.lineWidth = 1.25;
+    if (rh >= 16) {
+      const midX = (pts[0].x + pts[1].x) / 2;
+      ctx.beginPath();
+      ctx.moveTo(midX, pts[0].y);
+      ctx.lineTo(midX, pts[1].y);
+      ctx.stroke();
+      const dirY = pts[1].y >= pts[0].y ? 1 : -1;
+      ctx.beginPath();
+      ctx.moveTo(midX, pts[1].y);
+      ctx.lineTo(midX - 4, pts[1].y - dirY * 6);
+      ctx.lineTo(midX + 4, pts[1].y - dirY * 6);
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (rw >= 16) {
+      const midY = (pts[0].y + pts[1].y) / 2;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, midY);
+      ctx.lineTo(pts[1].x, midY);
+      ctx.stroke();
+      const dirX = pts[1].x >= pts[0].x ? 1 : -1;
+      ctx.beginPath();
+      ctx.moveTo(pts[1].x, midY);
+      ctx.lineTo(pts[1].x - dirX * 6, midY - 4);
+      ctx.lineTo(pts[1].x - dirX * 6, midY + 4);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Pip / price / % / bar / duration callout card
+    const pipCfg = getPipConfig(assetClass, symbol, pA.price);
+    const pipsDelta = priceDiff / pipCfg.pipSize;
+    const pipSign = pipsDelta >= 0 ? '+' : '-';
+    const pctDelta = pA.price > 0 ? (priceDiff / pA.price) * 100 : 0;
+    const pctSign = pctDelta >= 0 ? '+' : '-';
+    const absPriceStr = formatMarketPrice(Math.abs(priceDiff), assetClass, symbol);
+
+    const logA = conv.timeToLogical(pA.time);
+    const logB = conv.timeToLogical(pB.time);
+    const barCount =
+      logA !== null && logB !== null ? Math.max(1, Math.round(Math.abs(logB - logA))) : null;
+    const durStr = formatDurationCompact(pB.time - pA.time);
+
+    const line1 = `${pipSign}${Math.abs(pipsDelta).toFixed(pipCfg.decimals)} ${pipCfg.unit} (${pipSign}${absPriceStr} · ${pctSign}${Math.abs(pctDelta).toFixed(2)}%)`;
+    const line2 = barCount !== null ? `${barCount} bars · ${durStr}` : durStr;
+
+    ctx.save();
+    ctx.font = '600 11px JetBrains Mono, monospace';
+    const w1 = ctx.measureText(line1).width;
+    ctx.font = '500 10px JetBrains Mono, monospace';
+    const w2 = ctx.measureText(line2).width;
+    const boxW = Math.ceil(Math.max(w1, w2) + 18);
+    const boxH = 38;
+
+    const desiredX = (pts[0].x + pts[1].x) / 2 - boxW / 2;
+    const placeBelow = pts[1].y >= pts[0].y;
+    const desiredY = placeBelow ? Math.max(pts[0].y, pts[1].y) + 10 : Math.min(pts[0].y, pts[1].y) - boxH - 10;
+    const cardX = Math.max(8, Math.min(desiredX, plotW - boxW - 8));
+    const cardY = Math.max(8, Math.min(desiredY, plotH - boxH - 8));
+
+    ctx.fillStyle = isLightTheme ? 'rgba(255, 255, 255, 0.96)' : 'rgba(15, 19, 26, 0.94)';
+    ctx.fillRect(cardX, cardY, boxW, boxH);
+    ctx.strokeStyle = isSelected ? (isLightTheme ? '#0F172A' : '#FFFFFF') : accent;
+    ctx.lineWidth = isSelected ? 1.5 : 1.1;
+    ctx.strokeRect(cardX, cardY, boxW, boxH);
+
+    ctx.fillStyle = accent;
+    ctx.font = '600 11px JetBrains Mono, monospace';
+    ctx.fillText(line1, cardX + 9, cardY + 15);
+
+    ctx.fillStyle = isLightTheme ? '#475569' : '#CBD5E1';
+    ctx.font = '500 10px JetBrains Mono, monospace';
+    ctx.fillText(line2, cardX + 9, cardY + 30);
+    ctx.restore();
   } else if (item.type === 'fib' && item.points.length >= 2 && pts.length >= 2) {
     const leftX = Math.min(pts[0].x, pts[1].x);
     const rightX = Math.max(Math.max(pts[0].x, pts[1].x), leftX + 90);
@@ -642,7 +911,7 @@ export function renderChartDrawing(
     const y382 = priceToY(pEnd - diff * 0.382);
     const y618 = priceToY(pEnd - diff * 0.618);
     if (y382 !== null && y618 !== null) {
-      ctx.fillStyle = hexToRgba(item.color, 0.08);
+      ctx.fillStyle = hexToRgba(drawColor, 0.08);
       ctx.fillRect(leftX, Math.min(y382, y618), rightX - leftX, Math.abs(y618 - y382));
     }
 
@@ -660,7 +929,7 @@ export function renderChartDrawing(
       ctx.stroke();
 
       const lbl = `${(lvl * 100).toFixed(1)}% (${formatMarketPrice(priceAtLvl, assetClass, symbol)})`;
-      ctx.fillStyle = item.color;
+      ctx.fillStyle = drawColor;
       ctx.fillText(lbl, leftX + 4, y - 3);
     }
     ctx.setLineDash([]);
@@ -684,32 +953,42 @@ export function renderChartDrawing(
       ctx.save();
       ctx.setLineDash([4, 3]);
       ctx.lineWidth = 1;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.strokeStyle = isLightTheme ? 'rgba(15, 23, 42, 0.45)' : 'rgba(255, 255, 255, 0.45)';
       ctx.strokeRect(minX, minY, Math.max(1, maxX - minX), Math.max(1, maxY - minY));
       ctx.restore();
     }
   } else if (item.type === 'text' && pts.length >= 1 && item.text) {
     ctx.font = '600 12px Plus Jakarta Sans, DM Sans, sans-serif';
     const { width: boxW, height: boxH } = getTextBoxDimensions(ctx, item.text);
-    ctx.fillStyle = 'rgba(15, 19, 26, 0.92)';
+    ctx.fillStyle = isLightTheme ? 'rgba(255, 255, 255, 0.95)' : 'rgba(15, 19, 26, 0.92)';
     ctx.fillRect(pts[0].x, pts[0].y - boxH / 2, boxW, boxH);
-    ctx.strokeStyle = isSelected ? '#FFFFFF' : isHovered ? '#CBD5E1' : item.color;
+    ctx.strokeStyle = isSelected
+      ? isLightTheme
+        ? '#0F172A'
+        : '#FFFFFF'
+      : isHovered
+      ? isLightTheme
+        ? '#64748B'
+        : '#CBD5E1'
+      : drawColor;
     ctx.lineWidth = isSelected ? 1.5 : 1;
     ctx.strokeRect(pts[0].x, pts[0].y - boxH / 2, boxW, boxH);
-    ctx.fillStyle = item.color;
+    ctx.fillStyle = drawColor;
     ctx.fillText(item.text, pts[0].x + 7, pts[0].y + 4);
   }
 
   // Draw crisp anchor handles on selected, hovered, or preview diagrams
   if ((isSelected || isHovered || isPreview) && item.type !== 'text') {
     ctx.setLineDash([]);
-    const handles = isPreview
-      ? pts.slice(0, 2).map((p, idx) => ({
-          id: (idx === 0 ? 'p0' : 'p1') as HandleKind,
-          x: p.x,
-          y: p.y,
-          cursor: 'crosshair',
-        }))
+    const handles: DrawingHandle[] = isPreview
+      ? (item.type === 'elliott' || item.type === 'polyline' ? pts : pts.slice(0, 2)).map(
+          (p, idx) => ({
+            id: `p${idx}` as HandleKind,
+            x: p.x,
+            y: p.y,
+            cursor: 'crosshair',
+          })
+        )
       : getDrawingHandles(
           {
             id: item.id ?? 'preview',
@@ -729,10 +1008,18 @@ export function renderChartDrawing(
     for (const h of handles) {
       ctx.beginPath();
       ctx.arc(h.x, h.y, radius, 0, Math.PI * 2);
-      ctx.fillStyle = isSelected ? '#0F131A' : '#1E293B';
+      ctx.fillStyle = isLightTheme
+        ? '#FFFFFF'
+        : isSelected
+        ? '#0F131A'
+        : '#1E293B';
       ctx.fill();
       ctx.lineWidth = 2;
-      ctx.strokeStyle = isSelected ? '#FFFFFF' : item.color;
+      ctx.strokeStyle = isSelected
+        ? isLightTheme
+          ? '#0F172A'
+          : '#FFFFFF'
+        : drawColor;
       ctx.stroke();
     }
   }

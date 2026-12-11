@@ -186,3 +186,47 @@ export function formatVolumeCompact(volume: number): string {
   if (volume >= 1_000) return `${(volume / 1_000).toFixed(1)}K`;
   return String(Math.round(volume));
 }
+
+export function getPipConfig(
+  assetClass: AssetClass,
+  symbol: string,
+  refPrice: number
+): { pipSize: number; unit: 'pips' | 'pts'; decimals: number } {
+  const sym = symbol.toUpperCase();
+  if (assetClass === 'forex') {
+    if (sym.includes('JPY') || sym.includes('INR')) {
+      return { pipSize: 0.01, unit: 'pips', decimals: 1 };
+    }
+    return { pipSize: 0.0001, unit: 'pips', decimals: 1 };
+  }
+  if (assetClass === 'commodity') {
+    // Gold (XAU/USD / GC=F): 1 pip = $0.10 ($1.00 move = 10.0 pips, standard Exness/MT pip convention)
+    if (sym.includes('XAU') || sym.includes('GC=F')) {
+      return { pipSize: 0.1, unit: 'pips', decimals: 1 };
+    }
+    // Silver & WTI Oil: 1 pip = $0.01
+    return { pipSize: 0.01, unit: 'pips', decimals: 1 };
+  }
+  if (refPrice > 0 && refPrice < 1) {
+    return { pipSize: 0.0001, unit: 'pips', decimals: 1 };
+  }
+  if (refPrice >= 1 && refPrice < 20) {
+    return { pipSize: 0.01, unit: 'pips', decimals: 1 };
+  }
+  return { pipSize: 1, unit: 'pts', decimals: 2 };
+}
+
+export function formatDurationCompact(seconds: number): string {
+  const abs = Math.abs(Math.round(seconds));
+  if (abs < 60) return `${abs}s`;
+  const days = Math.floor(abs / 86400);
+  const hours = Math.floor((abs % 86400) / 3600);
+  const mins = Math.floor((abs % 3600) / 60);
+  if (days > 0) {
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (hours > 0) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  return `${mins}m`;
+}

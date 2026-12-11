@@ -4,7 +4,7 @@ export type ChartInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1D' | '1W';
 
 export type ChartStyle = 'candles' | 'bars' | 'area' | 'line';
 
-export type IndicatorId = 'ema20' | 'sma50' | 'bb' | 'volume' | 'rsi';
+export type IndicatorId = 'ema20' | 'sma50' | 'bb' | 'volume' | 'rsi' | 'orderflow';
 
 export interface OhlcvCandle {
   time: number; // Unix timestamp in seconds
@@ -13,6 +13,8 @@ export interface OhlcvCandle {
   low: number;
   close: number;
   volume: number;
+  buyVol?: number;
+  sellVol?: number;
 }
 
 export interface MarketChartPayload {
@@ -90,9 +92,13 @@ export interface HorizontalPriceLevel {
 export type DrawingToolId =
   | 'cursor'
   | 'trendline'
+  | 'hsegment'
   | 'ray'
   | 'hline'
   | 'vline'
+  | 'elliott'
+  | 'polyline'
+  | 'measure'
   | 'fib'
   | 'rect'
   | 'brush'
@@ -113,5 +119,39 @@ export interface ChartDrawing {
   lineWidth?: number;
   lineStyle?: 'solid' | 'dashed';
   extendRight?: boolean;
+  createdAt?: number;
+}
+
+export type LayoutThemeId = 'dark' | 'midnight' | 'light';
+
+export interface ChartSettings {
+  theme: LayoutThemeId;
+  chartBgColor: string;
+  gridVisible: boolean;
+  gridColor: string;
+  axisTextColor: string;
+  upCandleColor: string;
+  downCandleColor: string;
+  wickUpColor: string;
+  wickDownColor: string;
+  showWicks: boolean;
+  showPriceLine: boolean;
+  showCountdown: boolean;
+  timezone: string;
+  crosshairColor: string;
+}
+
+export interface SavedChartLayout {
+  id: string;
+  name: string;
+  symbol: string;
+  displaySymbol: string;
+  interval: ChartInterval;
+  chartStyle: ChartStyle;
+  activeIndicators: IndicatorId[];
+  drawings: ChartDrawing[];
+  priceLevels: HorizontalPriceLevel[];
+  settings?: ChartSettings;
+  savedAt: number;
 }
 

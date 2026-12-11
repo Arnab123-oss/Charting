@@ -21,6 +21,8 @@ interface OhlcvCandle {
   low: number;
   close: number;
   volume: number;
+  buyVol?: number;
+  sellVol?: number;
 }
 
 interface AliasEntry {
@@ -574,8 +576,19 @@ function getLive1mMap(exnessSymbol: string): Map<number, OhlcvCandle> {
   return map;
 }
 
+const lastLiveSpotPrice = new Map<string, { price: number; side: 'buy' | 'sell' }>();
+
 function recordLiveSpotTick(exnessSymbol: string, price: number, nowSec: number) {
   if (!Number.isFinite(price) || price <= 0) return;
+  const prevState = lastLiveSpotPrice.get(exnessSymbol);
+  let side: 'buy' | 'sell' = prevState?.side ?? 'buy';
+  if (prevState) {
+    if (price > prevState.price) side = 'buy';
+    else if (price < prevState.price) side = 'sell';
+  }
+  lastLiveSpotPrice.set(exnessSymbol, { price, side });
+  const isBuy = side === 'buy';
+
   const map = getLive1mMap(exnessSymbol);
   const minuteBucket = Math.floor(nowSec / 60) * 60;
   const existing = map.get(minuteBucket);
@@ -587,6 +600,8 @@ function recordLiveSpotTick(exnessSymbol: string, price: number, nowSec: number)
       low: price,
       close: price,
       volume: 1,
+      buyVol: isBuy ? 1 : 0,
+      sellVol: isBuy ? 0 : 1,
     });
     const cutoff = minuteBucket - 6 * 3600;
     for (const t of map.keys()) {
@@ -597,6 +612,8 @@ function recordLiveSpotTick(exnessSymbol: string, price: number, nowSec: number)
     if (price < existing.low) existing.low = price;
     existing.close = price;
     existing.volume += 1;
+    if (isBuy) existing.buyVol = (existing.buyVol ?? 0) + 1;
+    else existing.sellVol = (existing.sellVol ?? 0) + 1;
   }
 
   const lastFlush = live1mLastFlush.get(exnessSymbol) ?? 0;
@@ -682,18 +699,27 @@ async function fetchBinancePaxg1mCached(): Promise<OhlcvCandle[]> {
     );
     if (!res.ok) return cached?.candles ?? [];
     const rows = (await res.json()) as Array<
-      [number, string, string, string, string, string, number, string, number]
+      [number, string, string, string, string, string, number, string, number, string]
     >;
     if (!Array.isArray(rows)) return cached?.candles ?? [];
     const candles: OhlcvCandle[] = rows
-      .map((r) => ({
-        time: Math.floor(Number(r[0]) / 1000 / 60) * 60,
-        open: Number(r[1]),
-        high: Number(r[2]),
-        low: Number(r[3]),
-        close: Number(r[4]),
-        volume: Math.max(1, Math.round(Number(r[5]) * 100)),
-      }))
+      .map((r) => {
+        const totalVol = Math.max(1, Math.round(Number(r[5]) * 100));
+        const rawTakerBuy = Number(r[9]);
+        const buyVol = Number.isFinite(rawTakerBuy)
+          ? Math.max(0, Math.min(totalVol, Math.round(rawTakerBuy * 100)))
+          : Math.round(totalVol * 0.5);
+        return {
+          time: Math.floor(Number(r[0]) / 1000 / 60) * 60,
+          open: Number(r[1]),
+          high: Number(r[2]),
+          low: Number(r[3]),
+          close: Number(r[4]),
+          volume: totalVol,
+          buyVol,
+          sellVol: Math.max(0, totalVol - buyVol),
+        };
+      })
       .filter(
         (c) =>
           Number.isFinite(c.time) &&
@@ -827,6 +853,8 @@ async function buildSeamlessExnessCandles(
             low: bc.low + basis,
             close: bc.close + basis,
             volume: bc.volume || 1,
+            buyVol: bc.buyVol,
+            sellVol: bc.sellVol,
           });
         }
       }

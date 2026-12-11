@@ -10,6 +10,8 @@ export interface OhlcvCandle {
   low: number;
   close: number;
   volume: number;
+  buyVol?: number;
+  sellVol?: number;
 }
 
 const CACHE_DIR = '/tmp/ledgerline_exness_cache';
@@ -77,12 +79,16 @@ export function aggregateExnessCandles(
         low: c.low,
         close: c.close,
         volume: c.volume,
+        buyVol: c.buyVol ?? 0,
+        sellVol: c.sellVol ?? 0,
       });
     } else {
       if (c.high > cur.high) cur.high = c.high;
       if (c.low < cur.low) cur.low = c.low;
       cur.close = c.close;
       cur.volume += c.volume;
+      if (c.buyVol !== undefined) cur.buyVol = (cur.buyVol ?? 0) + c.buyVol;
+      if (c.sellVol !== undefined) cur.sellVol = (cur.sellVol ?? 0) + c.sellVol;
     }
   }
 
@@ -112,6 +118,8 @@ async function parseExnessZipTo1mCandles(buf: Buffer): Promise<OhlcvCandle[]> {
   let leftover = '';
   let lastMinutePrefix = '';
   let lastMinuteUnix = 0;
+  let prevTickBid = 0;
+  let lastTickSide: 'buy' | 'sell' = 'buy';
 
   const processLine = (line: string) => {
     if (line.length < 36 || line[1] === 'E') return;
@@ -153,6 +161,13 @@ async function parseExnessZipTo1mCandles(buf: Buffer): Promise<OhlcvCandle[]> {
     const bid = Number.parseFloat(bidStr);
     if (!Number.isFinite(bid) || bid <= 0) return;
 
+    if (prevTickBid > 0) {
+      if (bid > prevTickBid) lastTickSide = 'buy';
+      else if (bid < prevTickBid) lastTickSide = 'sell';
+    }
+    prevTickBid = bid;
+    const isBuy = lastTickSide === 'buy';
+
     const cur = candles1m.get(minBucket);
     if (!cur) {
       candles1m.set(minBucket, {
@@ -162,12 +177,16 @@ async function parseExnessZipTo1mCandles(buf: Buffer): Promise<OhlcvCandle[]> {
         low: bid,
         close: bid,
         volume: 1,
+        buyVol: isBuy ? 1 : 0,
+        sellVol: isBuy ? 0 : 1,
       });
     } else {
       if (bid > cur.high) cur.high = bid;
       if (bid < cur.low) cur.low = bid;
       cur.close = bid;
       cur.volume += 1;
+      if (isBuy) cur.buyVol = (cur.buyVol ?? 0) + 1;
+      else cur.sellVol = (cur.sellVol ?? 0) + 1;
     }
   };
 
