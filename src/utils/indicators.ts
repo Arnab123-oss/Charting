@@ -20,10 +20,10 @@ export function getCandleBucketBounds(
   interval: ChartInterval
 ): { bucketTime: number; nextCloseTime: number } {
   if (interval === '1W') {
-    // Align weekly boundary to Monday 00:00 UTC (epoch 1970-01-01 was Thursday, +345600s offset)
-    const offset = 345600;
+    // Align weekly boundary to Monday 00:00 UTC (epoch 1970-01-01 was Thursday; first Monday is +345600s)
+    const mondayOffset = 345600;
     const weekSec = 604800;
-    const bucketTime = Math.floor((nowSec + offset) / weekSec) * weekSec - offset;
+    const bucketTime = Math.floor((nowSec - mondayOffset) / weekSec) * weekSec + mondayOffset;
     return { bucketTime, nextCloseTime: bucketTime + weekSec };
   }
 

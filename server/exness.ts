@@ -62,12 +62,12 @@ export function aggregateExnessCandles(
 
   const step = getBucketSeconds(intervalKey);
   const isWeekly = intervalKey === '1W';
-  const weekOffset = 345600; // Align 1W to Monday 00:00 UTC
+  const mondayOffset = 345600; // Align 1W to Monday 00:00 UTC (1970-01-05)
 
   const buckets = new Map<number, OhlcvCandle>();
   for (const c of candles1m) {
     const bucketTime = isWeekly
-      ? Math.floor((c.time + weekOffset) / step) * step - weekOffset
+      ? Math.floor((c.time - mondayOffset) / step) * step + mondayOffset
       : Math.floor(c.time / step) * step;
 
     const cur = buckets.get(bucketTime);
@@ -586,7 +586,7 @@ export async function getExnessHistoryBefore(
 
 export async function fetchSwissquoteSpot(
   pair: string
-): Promise<{ price: number; bid: number; ask: number } | null> {
+): Promise<{ price: number; bid: number; ask: number; marketTime?: number } | null> {
   try {
     const res = await fetch(
       `https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/${pair}`,
@@ -594,6 +594,7 @@ export async function fetchSwissquoteSpot(
     );
     if (!res.ok) return null;
     const rows = (await res.json()) as Array<{
+      ts?: number;
       spreadProfilePrices?: Array<{
         spreadProfile?: string;
         bid?: number;
@@ -607,10 +608,16 @@ export async function fetchSwissquoteSpot(
       profiles.find((p) => p.spreadProfile === 'prime') ??
       profiles[0];
     if (typeof pick?.bid !== 'number' || typeof pick?.ask !== 'number') return null;
+    const rawTs = rows?.[0]?.ts;
+    const marketTime =
+      typeof rawTs === 'number' && Number.isFinite(rawTs)
+        ? Math.floor(rawTs / 1000)
+        : undefined;
     return {
       price: (pick.bid + pick.ask) / 2,
       bid: pick.bid,
       ask: pick.ask,
+      marketTime,
     };
   } catch {
     return null;

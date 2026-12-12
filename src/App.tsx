@@ -5,6 +5,7 @@ import {
   CandlestickChart,
   Check,
   ChevronDown,
+  Clock,
   Layers,
   LineChart,
   PanelRightClose,
@@ -53,6 +54,7 @@ import {
   loadSavedChartSettings,
 } from './utils/chartSettings';
 import { formatMarketPrice } from './utils/indicators';
+import { inferAssetClass, isMarketClosedBySchedule } from './utils/marketHours';
 
 const DEFAULT_WATCHLIST = [
   'GC=F',      // XAU/USD Gold
@@ -242,6 +244,38 @@ export default function App() {
   >(new Map());
   const activeRequestKeyRef = useRef<string>('');
   const lastSilentRefreshRef = useRef<number>(0);
+  const [scheduleClockMinute, setScheduleClockMinute] = useState<number>(() =>
+    Math.floor(Date.now() / 60_000)
+  );
+  const isReplayActiveRef = useRef(false);
+  isReplayActiveRef.current = replayPhase !== 'off';
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setScheduleClockMinute(Math.floor(Date.now() / 60_000));
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const resolvedAssetClass =
+    chartData &&
+    chartData.symbol.toUpperCase() === (chartData.symbol ?? activeSymbol).toUpperCase()
+      ? chartData.assetClass
+      : inferAssetClass(activeSymbol);
+  const isScheduleClosed = isMarketClosedBySchedule(
+    resolvedAssetClass,
+    scheduleClockMinute * 60_000
+  );
+  const isServerClosed =
+    (chartData &&
+      chartData.symbol.toUpperCase() === (chartData.symbol ?? activeSymbol).toUpperCase() &&
+      chartData.marketOpen === false) ||
+    (latestTick &&
+      latestTick.symbol.toUpperCase() === (chartData?.symbol ?? activeSymbol).toUpperCase() &&
+      latestTick.marketOpen === false);
+  const isAssetMarketOpen = !isScheduleClosed && !isServerClosed;
+  const isAssetMarketOpenRef = useRef(isAssetMarketOpen);
+  isAssetMarketOpenRef.current = isAssetMarketOpen;
 
   useEffect(() => {
     try {
@@ -400,9 +434,42 @@ export default function App() {
         // Prevent stale network responses from overwriting newer switches
         if (activeRequestKeyRef.current !== cacheKey) return;
 
-        setChartData(data);
+        if (!silent) {
+          setOlderCandlesBatch(null);
+          setChartData(data);
+        } else {
+          setChartData((prev) => {
+            if (
+              !prev ||
+              prev.symbol.toUpperCase() !== data.symbol.toUpperCase() ||
+              prev.interval !== data.interval
+            ) {
+              return data;
+            }
+            const prevLast = prev.candles[prev.candles.length - 1];
+            const nextLast = data.candles[data.candles.length - 1];
+            if (
+              prevLast &&
+              nextLast &&
+              prevLast.time === nextLast.time &&
+              prevLast.close === nextLast.close &&
+              prevLast.high === nextLast.high &&
+              prevLast.low === nextLast.low &&
+              prev.candles.length === data.candles.length &&
+              prev.marketOpen === data.marketOpen
+            ) {
+              return prev;
+            }
+            const firstIncomingTime = data.candles[0]?.time ?? Infinity;
+            const earlierKept = prev.candles.filter((c) => c.time < firstIncomingTime);
+            return {
+              ...data,
+              candles:
+                earlierKept.length > 0 ? [...earlierKept, ...data.candles] : data.candles,
+            };
+          });
+        }
         setHasMoreHistory(Boolean(data.hasMoreHistory));
-        setOlderCandlesBatch(null);
         setChartError(null);
       } catch (err) {
         if (!silent && activeRequestKeyRef.current === cacheKey) {
@@ -418,6 +485,7 @@ export default function App() {
   );
 
   const handleRequestSilentRefresh = useCallback(() => {
+    if (!isAssetMarketOpenRef.current || isReplayActiveRef.current) return;
     const nowMs = Date.now();
     if (nowMs - lastSilentRefreshRef.current < 8000) return;
     lastSilentRefreshRef.current = nowMs;
@@ -568,9 +636,9 @@ export default function App() {
     fetchWatchlistQuotes();
   }, [fetchWatchlistQuotes]);
 
-  // Real-time SSE tick stream for the active symbol & timeframe
+  // Real-time SSE tick stream for the active symbol & timeframe (skipped when market is closed)
   useEffect(() => {
-    if (!liveStreaming) return;
+    if (!liveStreaming || !isAssetMarketOpen) return;
 
     const streamUrl = `/api/market/stream?symbol=${encodeURIComponent(
       activeSymbol
@@ -580,7 +648,12 @@ export default function App() {
     es.onmessage = (event) => {
       try {
         const tick = JSON.parse(event.data) as LiveTickEvent;
-        if (!tick || typeof tick.price !== 'number') return;
+        if (!tick) return;
+        if (tick.marketOpen === false) {
+          setLatestTick(tick);
+          return;
+        }
+        if (typeof tick.price !== 'number') return;
         setLatestTick(tick);
         setLiveQuoteOverride({
           symbol: tick.symbol,
@@ -600,7 +673,7 @@ export default function App() {
       es.close();
       window.clearInterval(quoteTimer);
     };
-  }, [liveStreaming, activeSymbol, interval, fetchWatchlistQuotes]);
+  }, [liveStreaming, isAssetMarketOpen, activeSymbol, interval, fetchWatchlistQuotes]);
 
   const toggleIndicator = (id: IndicatorId) => {
     setActiveIndicators((prev) =>
@@ -1034,183 +1107,189 @@ export default function App() {
         isLightTheme ? 'theme-light' : ''
       }`}
     >
-      {/* Top Bar Contract: 3 clean zones separated by gap-8 */}
-      <header
-        className={`flex h-14 shrink-0 items-center justify-between gap-8 border-b px-4 sm:px-6 ${chromeBg}`}
-      >
-        {/* Zone 1: Single-line Brand Wordmark */}
-        <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
-          <svg
-            viewBox="0 0 24 24"
-            className={`h-5 w-5 ${isLightTheme ? 'text-teal-600' : 'text-teal-400'}`}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.2"
-            aria-hidden="true"
-          >
-            <path d="M5 17V9M10 17V5M15 17v-6M20 17V7" strokeLinecap="round" />
-          </svg>
-          <span
-            className={`font-display text-base font-bold tracking-tight ${
-              isLightTheme ? 'text-slate-900' : 'text-white'
-            }`}
-          >
-            Ledgerline
-          </span>
-        </div>
-
-        {/* Zone 2: Closable Asset Tabs + Add Asset Tab (+) */}
-        <nav
-          aria-label="Asset Tabs"
-          className={`toolbar-scroll hidden min-w-0 items-center gap-4 overflow-x-auto py-2 text-xs font-medium md:flex ${
-            isLightTheme ? 'text-slate-500' : 'text-slate-400'
-          }`}
-        >
-          {assetTabs.map((item) => {
-            const isActive = activeSymbol.toUpperCase() === item.symbol.toUpperCase();
-            return (
-              <div key={item.symbol} className="group relative inline-flex shrink-0 items-center">
-                <button
-                  type="button"
-                  onClick={() => setActiveSymbol(item.symbol)}
-                  className={`whitespace-nowrap pr-4 py-0.5 transition-colors ${
-                    isLightTheme ? 'hover:text-slate-900' : 'hover:text-white'
-                  } ${
-                    isActive
-                      ? `${
-                          isLightTheme
-                            ? 'text-slate-900 decoration-teal-600'
-                            : 'text-white decoration-teal-400'
-                        } underline underline-offset-8`
-                      : ''
-                  }`}
-                >
-                  {item.label}
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleCloseAssetTab(item.symbol);
-                  }}
-                  title={`Close ${item.label} tab`}
-                  aria-label={`Close ${item.label} tab`}
-                  className={`absolute -top-0.5 right-0 flex h-3.5 w-3.5 items-center justify-center rounded-full transition-colors ${
-                    isLightTheme
-                      ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-800'
-                      : 'text-slate-500 hover:bg-[#2A2E39] hover:text-slate-100'
-                  }`}
-                >
-                  <X className="h-2.5 w-2.5" />
-                </button>
-              </div>
-            );
-          })}
-
-          <button
-            type="button"
-            onClick={() => {
-              setSearchMode('add-tab');
-              setSearchOpen(true);
-            }}
-            title="Add asset in new tab"
-            aria-label="Add asset in new tab"
-            className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition-colors ${
-              isLightTheme
-                ? 'border-slate-200 text-slate-600 hover:border-teal-500 hover:bg-teal-50 hover:text-teal-700'
-                : 'border-[#2A2E39] text-slate-400 hover:border-teal-500/60 hover:bg-teal-500/15 hover:text-teal-300'
-            }`}
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-        </nav>
-
-        {/* Zone 3: Primary Action Button */}
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setSearchMode('switch');
-              setSearchOpen(true);
-            }}
-            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-teal-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-teal-500"
-          >
-            <Search className="h-3.5 w-3.5" />
-            Search Symbol
-          </button>
-        </div>
-      </header>
-
       {/* Main Chart Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left / Center Chart Area */}
         <div className="flex min-w-0 flex-1 flex-col">
-          {/* Chart Toolbar */}
+          {/* Unified Workspace Toolbar: Consolidated Asset Tabs + Description + Chart Controls */}
           <div
-            className={`flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2 ${chromeBg}`}
+            className={`flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b px-4 py-1.5 ${chromeBg}`}
           >
-            {/* Active Asset Ticker & Live Quote */}
-            <div className="flex flex-wrap items-center gap-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchMode('switch');
-                  setSearchOpen(true);
-                }}
-                className={`flex items-center gap-2 rounded-md px-2 py-1 text-left transition-colors ${
-                  isLightTheme ? 'hover:bg-slate-100' : 'hover:bg-[#1E222D]'
-                }`}
-                title="Click to switch asset"
-              >
-                <span
-                  className={`font-display text-sm font-bold ${
-                    isLightTheme ? 'text-slate-900' : 'text-white'
+            {/* Consolidated Asset Tabs, Search & Active Asset Description */}
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              {/* Row 1: Brand mark + Closable Asset Tabs + Add Tab (+) + Search */}
+              <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex shrink-0 items-center gap-1.5" title="Ledgerline">
+                  <svg
+                    viewBox="0 0 24 24"
+                    className={`h-4 w-4 ${isLightTheme ? 'text-teal-600' : 'text-teal-400'}`}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    aria-hidden="true"
+                  >
+                    <path d="M5 17V9M10 17V5M15 17v-6M20 17V7" strokeLinecap="round" />
+                  </svg>
+                  <span
+                    className={`hidden font-display text-xs font-bold tracking-tight sm:inline ${
+                      isLightTheme ? 'text-slate-900' : 'text-white'
+                    }`}
+                  >
+                    Ledgerline
+                  </span>
+                </div>
+
+                <div
+                  className={`h-3.5 w-px shrink-0 ${
+                    isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'
                   }`}
-                >
-                  {chartData?.displaySymbol ?? activeSymbol}
-                </span>
-                <span
-                  className={`hidden text-xs sm:inline ${
+                />
+
+                <nav
+                  aria-label="Asset Tabs"
+                  className={`toolbar-scroll flex min-w-0 items-center gap-3 overflow-x-auto py-0.5 text-xs font-medium ${
                     isLightTheme ? 'text-slate-500' : 'text-slate-400'
                   }`}
                 >
-                  {chartData?.name ?? ''}
-                </span>
-              </button>
+                  {assetTabs.map((item) => {
+                    const isActive = activeSymbol.toUpperCase() === item.symbol.toUpperCase();
+                    return (
+                      <div
+                        key={item.symbol}
+                        className="group relative inline-flex shrink-0 items-center"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setActiveSymbol(item.symbol)}
+                          className={`whitespace-nowrap pr-4 py-0.5 transition-colors ${
+                            isLightTheme ? 'hover:text-slate-900' : 'hover:text-white'
+                          } ${
+                            isActive
+                              ? `${
+                                  isLightTheme
+                                    ? 'text-slate-900 decoration-teal-600'
+                                    : 'text-white decoration-teal-400'
+                                } underline underline-offset-4`
+                              : ''
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCloseAssetTab(item.symbol);
+                          }}
+                          title={`Close ${item.label} tab`}
+                          aria-label={`Close ${item.label} tab`}
+                          className={`absolute -top-0.5 right-0 flex h-3.5 w-3.5 items-center justify-center rounded-full transition-colors ${
+                            isLightTheme
+                              ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-800'
+                              : 'text-slate-500 hover:bg-[#2A2E39] hover:text-slate-100'
+                          }`}
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
 
-              {chartData && (
-                <div className="flex items-baseline gap-2.5 font-mono tabular-nums">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchMode('add-tab');
+                      setSearchOpen(true);
+                    }}
+                    title="Add asset in new tab"
+                    aria-label="Add asset in new tab"
+                    className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-colors ${
+                      isLightTheme
+                        ? 'border-slate-200 text-slate-600 hover:border-teal-500 hover:bg-teal-50 hover:text-teal-700'
+                        : 'border-[#2A2E39] text-slate-400 hover:border-teal-500/60 hover:bg-teal-500/15 hover:text-teal-300'
+                    }`}
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                </nav>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchMode('switch');
+                    setSearchOpen(true);
+                  }}
+                  title="Search Symbol (Ctrl/Cmd+K)"
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-teal-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-teal-500"
+                >
+                  <Search className="h-3 w-3" />
+                  <span className="hidden sm:inline">Search Symbol</span>
+                </button>
+              </div>
+
+              {/* Row 2: Active Asset Description & Live Quote */}
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchMode('switch');
+                    setSearchOpen(true);
+                  }}
+                  className={`flex items-baseline gap-2 rounded px-1 py-0.5 text-left transition-colors ${
+                    isLightTheme ? 'hover:bg-slate-100' : 'hover:bg-[#1E222D]'
+                  }`}
+                  title="Click to switch asset"
+                >
                   <span
-                    className="text-base font-semibold transition-colors"
-                    style={{
-                      color: replayActiveBar
-                        ? isLightTheme
+                    className={`font-display text-sm font-bold ${
+                      isLightTheme ? 'text-slate-900' : 'text-white'
+                    }`}
+                  >
+                    {chartData?.displaySymbol ?? activeSymbol}
+                  </span>
+                  <span
+                    className={`text-xs ${
+                      isLightTheme ? 'text-slate-500' : 'text-slate-400'
+                    }`}
+                  >
+                    {chartData?.name ?? ''}
+                  </span>
+                </button>
+
+                {chartData && (
+                  <div className="flex items-baseline gap-2 font-mono tabular-nums">
+                    <span
+                      className="text-sm font-semibold transition-colors"
+                      style={{
+                        color: replayActiveBar
+                          ? isLightTheme
+                            ? '#0F172A'
+                            : '#FFFFFF'
+                          : liveQuoteOverride?.direction === 'up'
+                          ? uiUpColor
+                          : liveQuoteOverride?.direction === 'down'
+                          ? uiDownColor
+                          : isLightTheme
                           ? '#0F172A'
-                          : '#FFFFFF'
-                        : liveQuoteOverride?.direction === 'up'
-                        ? uiUpColor
-                        : liveQuoteOverride?.direction === 'down'
-                        ? uiDownColor
-                        : isLightTheme
-                        ? '#0F172A'
-                        : '#FFFFFF',
-                    }}
-                  >
-                    {formatMarketPrice(displayPrice, chartData.assetClass, chartData.symbol)}
-                  </span>
-                  <span
-                    className="text-xs font-medium"
-                    style={{
-                      color: isPositive ? uiUpColor : uiDownColor,
-                    }}
-                  >
-                    {isPositive ? '+' : ''}
-                    {formatMarketPrice(displayChange, chartData.assetClass, chartData.symbol)} (
-                    {isPositive ? '+' : ''}
-                    {displayChangePercent.toFixed(2)}%)
-                  </span>
-                </div>
-              )}
+                          : '#FFFFFF',
+                      }}
+                    >
+                      {formatMarketPrice(displayPrice, chartData.assetClass, chartData.symbol)}
+                    </span>
+                    <span
+                      className="text-xs font-medium"
+                      style={{
+                        color: isPositive ? uiUpColor : uiDownColor,
+                      }}
+                    >
+                      {isPositive ? '+' : ''}
+                      {formatMarketPrice(displayChange, chartData.assetClass, chartData.symbol)} (
+                      {isPositive ? '+' : ''}
+                      {displayChangePercent.toFixed(2)}%)
+                    </span>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Timeframes, Styles, Indicators & Live Controls */}
@@ -1421,22 +1500,36 @@ export default function App() {
                 <span>Replay</span>
               </button>
 
-              {/* Live Tick Stream Toggle */}
-              <button
-                type="button"
-                onClick={() => setLiveStreaming((v) => !v)}
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                  liveStreaming
-                    ? isLightTheme
-                      ? 'border-emerald-600/35 bg-emerald-50 text-emerald-700'
-                      : 'border-[#26A69A]/50 bg-[#26A69A]/15 text-[#26A69A]'
-                    : borderBtnIdle
-                }`}
-                title="Toggle real-time tick-by-tick market stream"
-              >
-                <Activity className="h-3 w-3" />
-                {liveStreaming ? 'Live Ticks' : 'Paused'}
-              </button>
+              {/* Live Tick Stream Toggle / Market Closed Indicator */}
+              {!isAssetMarketOpen ? (
+                <div
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium ${
+                    isLightTheme
+                      ? 'border-amber-500/40 bg-amber-50 text-amber-700'
+                      : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  }`}
+                  title="Market is closed (weekend or off-hours) — live API fetching paused"
+                >
+                  <Clock className="h-3 w-3" />
+                  <span>Closed</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setLiveStreaming((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    liveStreaming
+                      ? isLightTheme
+                        ? 'border-emerald-600/35 bg-emerald-50 text-emerald-700'
+                        : 'border-[#26A69A]/50 bg-[#26A69A]/15 text-[#26A69A]'
+                      : borderBtnIdle
+                  }`}
+                  title="Toggle real-time tick-by-tick market stream"
+                >
+                  <Activity className="h-3 w-3" />
+                  {liveStreaming ? 'Live Ticks' : 'Paused'}
+                </button>
+              )}
 
               {/* Layout Button (displays active layout name) + Direct Save Changes button */}
               <div className="flex items-center gap-1">
@@ -1798,6 +1891,7 @@ export default function App() {
                   onDeleteSelectedDrawing={handleDeleteSelectedDrawing}
                   latestTick={isReplayActive ? null : latestTick}
                   liveStreaming={isReplayActive ? false : liveStreaming}
+                  marketOpen={isAssetMarketOpen}
                   loading={chartLoading}
                   onAddPriceLevel={handleAddPriceLevel}
                   onRemovePriceLevel={handleRemovePriceLevel}

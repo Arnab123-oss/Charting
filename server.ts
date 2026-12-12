@@ -11,6 +11,7 @@ import {
   warmExnessCacheInBackground,
   warmExnessYearInBackground,
 } from './server/exness.ts';
+import { isMarketClosedBySchedule, isMarketTimeStale } from './src/utils/marketHours.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -427,9 +428,9 @@ function getCandleBucketBounds(nowSec: number, interval: string): {
   nextCloseTime: number;
 } {
   if (interval === '1W') {
-    const offset = 345600;
+    const mondayOffset = 345600;
     const weekSec = 604800;
-    const bucketTime = Math.floor((nowSec + offset) / weekSec) * weekSec - offset;
+    const bucketTime = Math.floor((nowSec - mondayOffset) / weekSec) * weekSec + mondayOffset;
     return { bucketTime, nextCloseTime: bucketTime + weekSec };
   }
   const step = INTERVAL_SECONDS[interval] ?? 900;
@@ -493,7 +494,7 @@ async function fetchKrakenTicker(
 
 async function fetchYahooLiveTick(
   yahooSymbol: string
-): Promise<{ price: number; marketTime?: number; volume?: number } | null> {
+): Promise<{ price: number; marketTime?: number; marketState?: string; volume?: number } | null> {
   try {
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
       yahooSymbol
@@ -511,6 +512,7 @@ async function fetchYahooLiveTick(
           meta?: {
             regularMarketPrice?: number;
             regularMarketTime?: number;
+            marketState?: string;
             regularMarketVolume?: number;
           };
         }>;
@@ -521,6 +523,7 @@ async function fetchYahooLiveTick(
     return {
       price: meta.regularMarketPrice,
       marketTime: typeof meta.regularMarketTime === 'number' ? meta.regularMarketTime : undefined,
+      marketState: typeof meta.marketState === 'string' ? meta.marketState : undefined,
       volume: typeof meta.regularMarketVolume === 'number' ? meta.regularMarketVolume : undefined,
     };
   } catch {
@@ -539,11 +542,11 @@ const SWISSQUOTE_PAIRS_BY_EXNESS: Record<string, string> = {
 
 const spotSnapshotCache = new Map<
   string,
-  { price: number; bid: number; ask: number; fetchedAt: number }
+  { price: number; bid: number; ask: number; marketTime?: number; fetchedAt: number }
 >();
 const spotInflight = new Map<
   string,
-  Promise<{ price: number; bid: number; ask: number } | null>
+  Promise<{ price: number; bid: number; ask: number; marketTime?: number } | null>
 >();
 const live1mBarsByExness = new Map<string, Map<number, OhlcvCandle>>();
 const live1mLastFlush = new Map<string, number>();
@@ -564,7 +567,12 @@ function getLive1mMap(exnessSymbol: string): Map<number, OhlcvCandle> {
         const parsed = JSON.parse(fs.readFileSync(diskPath, 'utf8')) as OhlcvCandle[];
         const cutoff = Math.floor(Date.now() / 1000) - 6 * 3600;
         for (const c of parsed) {
-          if (c && typeof c.time === 'number' && c.time >= cutoff) {
+          if (
+            c &&
+            typeof c.time === 'number' &&
+            c.time >= cutoff &&
+            !isMarketClosedBySchedule('forex', c.time * 1000)
+          ) {
             map.set(c.time, c);
           }
         }
@@ -636,10 +644,17 @@ function recordLiveSpotTick(exnessSymbol: string, price: number, nowSec: number)
 async function getSwissquoteSpotCached(
   pair: string,
   exnessSymbol?: string
-): Promise<{ price: number; bid: number; ask: number } | null> {
+): Promise<{ price: number; bid: number; ask: number; marketTime?: number } | null> {
+  const closedBySchedule = isMarketClosedBySchedule('forex');
+  const ttlMs = closedBySchedule ? 15 * 60_000 : 1200;
   const cached = spotSnapshotCache.get(pair);
-  if (cached && Date.now() - cached.fetchedAt < 1200) {
-    return { price: cached.price, bid: cached.bid, ask: cached.ask };
+  if (cached && Date.now() - cached.fetchedAt < ttlMs) {
+    return {
+      price: cached.price,
+      bid: cached.bid,
+      ask: cached.ask,
+      marketTime: cached.marketTime,
+    };
   }
 
   const inflight = spotInflight.get(pair);
@@ -653,7 +668,10 @@ async function getSwissquoteSpotCached(
         const sym =
           exnessSymbol ??
           Object.entries(SWISSQUOTE_PAIRS_BY_EXNESS).find(([, p]) => p === pair)?.[0];
-        if (sym) {
+        const isQuoteFresh =
+          !closedBySchedule &&
+          (!sq.marketTime || !isMarketTimeStale('forex', sq.marketTime));
+        if (sym && isQuoteFresh) {
           recordLiveSpotTick(sym, sq.price, Math.floor(Date.now() / 1000));
         }
       }
@@ -951,16 +969,22 @@ async function fetchLiveTickData(resolved: AliasEntry): Promise<{
   ask?: number;
   volume?: number;
   marketTime?: number;
+  marketOpen: boolean;
   source: string;
 } | null> {
+  const schedClosed = isMarketClosedBySchedule(resolved.assetClass);
+
   if (resolved.swissquotePair) {
     const sq = await getSwissquoteSpotCached(resolved.swissquotePair, resolved.exnessSymbol);
     if (sq) {
+      const marketOpen =
+        !schedClosed && !isMarketTimeStale(resolved.assetClass, sq.marketTime);
       return {
         price: sq.price,
         bid: sq.bid,
         ask: sq.ask,
-        marketTime: Math.floor(Date.now() / 1000),
+        marketTime: sq.marketTime,
+        marketOpen,
         source: 'Swissquote Spot',
       };
     }
@@ -972,6 +996,7 @@ async function fetchLiveTickData(resolved: AliasEntry): Promise<{
       return {
         ...kraken,
         marketTime: Math.floor(Date.now() / 1000),
+        marketOpen: true,
         source: 'Kraken Live',
       };
     }
@@ -983,6 +1008,7 @@ async function fetchLiveTickData(resolved: AliasEntry): Promise<{
       return {
         price: spot,
         marketTime: Math.floor(Date.now() / 1000),
+        marketOpen: true,
         source: 'Coinbase Live',
       };
     }
@@ -990,10 +1016,15 @@ async function fetchLiveTickData(resolved: AliasEntry): Promise<{
 
   const yahoo = await fetchYahooLiveTick(resolved.yahooSymbol);
   if (yahoo) {
+    const marketOpen =
+      !schedClosed &&
+      yahoo.marketState !== 'CLOSED' &&
+      !isMarketTimeStale(resolved.assetClass, yahoo.marketTime);
     return {
       price: yahoo.price,
       volume: yahoo.volume,
       marketTime: yahoo.marketTime,
+      marketOpen,
       source: 'Yahoo Live',
     };
   }
@@ -1185,7 +1216,11 @@ async function fetchYahoo1mWindow(
           prev.high = Math.max(prev.high, h);
           prev.low = Math.min(prev.low, l);
           prev.close = c;
-          prev.volume += vol;
+          if (t === minT) {
+            prev.volume += vol;
+          } else if (vol > prev.volume) {
+            prev.volume = vol;
+          }
         }
       }
     }
@@ -1195,7 +1230,12 @@ async function fetchYahoo1mWindow(
   }
 }
 
-async function fetchYahooChart(yahooSymbol: string, intervalKey: string, rangeOverride?: string) {
+async function fetchYahooChart(
+  yahooSymbol: string,
+  intervalKey: string,
+  rangeOverride?: string,
+  assetClass?: AliasEntry['assetClass']
+) {
   const cfg = INTERVAL_CONFIG[intervalKey] ?? INTERVAL_CONFIG['15m'];
   const nowSec = Math.floor(Date.now() / 1000);
   const queryWindow = rangeOverride
@@ -1228,7 +1268,9 @@ async function fetchYahooChart(yahooSymbol: string, intervalKey: string, rangeOv
           longName?: string;
           currency?: string;
           exchangeName?: string;
+          marketState?: string;
           regularMarketPrice?: number;
+          regularMarketTime?: number;
           chartPreviousClose?: number;
           previousClose?: number;
           regularMarketDayHigh?: number;
@@ -1255,6 +1297,9 @@ async function fetchYahooChart(yahooSymbol: string, intervalKey: string, rangeOv
     throw new Error(json.chart?.error?.description || `Symbol "${yahooSymbol}" not found`);
   }
 
+  const resolvedClass = assetClass ?? resolveSymbol(yahooSymbol).assetClass;
+  const isSessionEquity = resolvedClass === 'stock' || resolvedClass === 'index';
+
   const timestamps = result.timestamp ?? [];
   const quote = result.indicators?.quote?.[0] ?? {};
   const opens = quote.open ?? [];
@@ -1263,8 +1308,9 @@ async function fetchYahooChart(yahooSymbol: string, intervalKey: string, rangeOv
   const closes = quote.close ?? [];
   const volumes = quote.volume ?? [];
 
+  const bucketMap = new Map<number, OhlcvCandle>();
   const rawCandles: OhlcvCandle[] = [];
-  let prevTime = -1;
+  let lastRawTime = -1;
 
   for (let i = 0; i < timestamps.length; i++) {
     const t = timestamps[i];
@@ -1288,8 +1334,157 @@ async function fetchYahooChart(yahooSymbol: string, intervalKey: string, rangeOv
       continue;
     }
 
-    if (t <= prevTime) continue;
-    prevTime = t;
+    if (t <= lastRawTime) continue;
+    lastRawTime = t;
+
+    const vol = typeof v === 'number' && Number.isFinite(v) ? v : 0;
+
+    if (intervalKey === '1m' || intervalKey === '5m' || intervalKey === '15m') {
+      const step = INTERVAL_SECONDS[intervalKey] ?? 900;
+      const bucketTime = Math.floor(t / step) * step;
+      const existing = bucketMap.get(bucketTime);
+      if (!existing) {
+        bucketMap.set(bucketTime, {
+          time: bucketTime,
+          open: o,
+          high: h,
+          low: l,
+          close: c,
+          volume: vol,
+        });
+      } else {
+        existing.high = Math.max(existing.high, h);
+        existing.low = Math.min(existing.low, l);
+        existing.close = c;
+        if (t === bucketTime) {
+          existing.volume += vol;
+        } else if (vol > existing.volume) {
+          existing.volume = vol;
+        }
+      }
+      continue;
+    }
+
+    if (intervalKey === '1h' || cfg.aggregateHours) {
+      if (!isSessionEquity) {
+        const bucketTime = Math.floor(t / 3600) * 3600;
+        const existing = bucketMap.get(bucketTime);
+        if (!existing) {
+          bucketMap.set(bucketTime, {
+            time: bucketTime,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: vol,
+          });
+        } else {
+          existing.high = Math.max(existing.high, h);
+          existing.low = Math.min(existing.low, l);
+          existing.close = c;
+          if (t === bucketTime) {
+            existing.volume += vol;
+          } else if (vol > existing.volume) {
+            existing.volume = vol;
+          }
+        }
+      } else {
+        // Session equities/indices (e.g. NYSE :30, NSE :15) — preserve session-aligned hourly opens,
+        // while merging Yahoo's off-grid live regularMarketTime snapshot into the active trading hour.
+        const prevBar = rawCandles[rawCandles.length - 1];
+        if (
+          prevBar &&
+          t - prevBar.time < 3600 &&
+          (t % 300 !== 0 || vol === 0)
+        ) {
+          prevBar.high = Math.max(prevBar.high, h);
+          prevBar.low = Math.min(prevBar.low, l);
+          prevBar.close = c;
+          if (vol > prevBar.volume) {
+            prevBar.volume = vol;
+          }
+        } else {
+          let canonicalTime = t;
+          if (t % 300 !== 0) {
+            const sessionOffset = prevBar ? prevBar.time % 3600 : 0;
+            const shifted = Math.floor((t - sessionOffset) / 3600) * 3600 + sessionOffset;
+            canonicalTime = prevBar && shifted > prevBar.time ? shifted : Math.floor(t / 900) * 900;
+          }
+          if (prevBar && canonicalTime === prevBar.time) {
+            prevBar.high = Math.max(prevBar.high, h);
+            prevBar.low = Math.min(prevBar.low, l);
+            prevBar.close = c;
+            if (vol > prevBar.volume) prevBar.volume = vol;
+          } else {
+            rawCandles.push({
+              time: canonicalTime,
+              open: o,
+              high: h,
+              low: l,
+              close: c,
+              volume: vol,
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (intervalKey === '1D') {
+      const dayKey = Math.floor(t / 86400) * 86400;
+      const existing = bucketMap.get(dayKey);
+      if (!existing) {
+        const canonicalTime = !isSessionEquity
+          ? t % 86400 === 0
+            ? t
+            : dayKey
+          : t % 300 === 0
+          ? t
+          : Math.floor(t / 60) * 60;
+        bucketMap.set(dayKey, {
+          time: canonicalTime,
+          open: o,
+          high: h,
+          low: l,
+          close: c,
+          volume: vol,
+        });
+      } else {
+        existing.high = Math.max(existing.high, h);
+        existing.low = Math.min(existing.low, l);
+        existing.close = c;
+        if (vol > existing.volume) {
+          existing.volume = vol;
+        }
+      }
+      continue;
+    }
+
+    if (intervalKey === '1W') {
+      const weekKey = getCandleBucketBounds(t, '1W').bucketTime;
+      const existing = bucketMap.get(weekKey);
+      if (!existing) {
+        const canonicalTime = !isSessionEquity || t % 60 !== 0 ? weekKey : t;
+        bucketMap.set(weekKey, {
+          time: canonicalTime,
+          open: o,
+          high: h,
+          low: l,
+          close: c,
+          volume: vol,
+        });
+      } else {
+        existing.high = Math.max(existing.high, h);
+        existing.low = Math.min(existing.low, l);
+        existing.close = c;
+        if (t - existing.time >= 86400 && t % 86400 !== 0 && vol < existing.volume) {
+          existing.volume += vol;
+        } else if (vol > existing.volume) {
+          existing.volume = vol;
+        }
+      }
+      continue;
+    }
 
     rawCandles.push({
       time: t,
@@ -1297,13 +1492,18 @@ async function fetchYahooChart(yahooSymbol: string, intervalKey: string, rangeOv
       high: h,
       low: l,
       close: c,
-      volume: typeof v === 'number' && Number.isFinite(v) ? v : 0,
+      volume: vol,
     });
   }
 
+  const normalizedCandles =
+    bucketMap.size > 0
+      ? Array.from(bucketMap.values()).sort((a, b) => a.time - b.time)
+      : rawCandles;
+
   const candles = cfg.aggregateHours
-    ? aggregateCandles(rawCandles, cfg.aggregateHours)
-    : rawCandles;
+    ? aggregateCandles(normalizedCandles, cfg.aggregateHours)
+    : normalizedCandles;
 
   return {
     meta: result.meta,
@@ -1311,8 +1511,9 @@ async function fetchYahooChart(yahooSymbol: string, intervalKey: string, rangeOv
   };
 }
 
-// Lightweight 4-second response cache for batch quotes
+// Lightweight response caches for quotes
 const quoteCache = new Map<string, { expiresAt: number; data: unknown }>();
+const closedSymbolQuoteCache = new Map<string, { expiresAt: number; quote: Record<string, unknown> }>();
 
 async function startServer() {
   const app = express();
@@ -1323,6 +1524,7 @@ async function startServer() {
       const rawSymbol = String(req.query.symbol ?? 'XAUUSD');
       const interval = String(req.query.interval ?? '15m');
       const resolved = resolveSymbol(rawSymbol);
+      const schedClosed = isMarketClosedBySchedule(resolved.assetClass);
 
       if (resolved.exnessSymbol) {
         warmExnessYearInBackground(resolved.exnessSymbol);
@@ -1339,6 +1541,9 @@ async function startServer() {
           const prevClose = exData.previousClose || livePrice;
           const change = livePrice - prevClose;
           const changePercent = prevClose > 0 ? (change / prevClose) * 100 : 0;
+          const marketOpen =
+            !schedClosed &&
+            (!sqSpot?.marketTime || !isMarketTimeStale(resolved.assetClass, sqSpot.marketTime));
 
           res.json({
             symbol: resolved.yahooSymbol,
@@ -1356,6 +1561,7 @@ async function startServer() {
             volume: exData.volume24h,
             interval,
             hasMoreHistory: true,
+            marketOpen,
             updatedAt: new Date().toISOString(),
             candles,
           });
@@ -1364,21 +1570,46 @@ async function startServer() {
       }
 
       const [{ meta, candles }, coinbaseSpot] = await Promise.all([
-        fetchYahooChart(resolved.yahooSymbol, interval),
+        fetchYahooChart(resolved.yahooSymbol, interval, undefined, resolved.assetClass),
         resolved.coinbasePair ? fetchCoinbaseSpot(resolved.coinbasePair) : Promise.resolve(null),
       ]);
 
-      const lastCandle = candles[candles.length - 1];
+      const nowSec = Math.floor(Date.now() / 1000);
+      let lastCandle = candles[candles.length - 1];
       const livePrice =
         coinbaseSpot ??
         meta.regularMarketPrice ??
         (lastCandle ? lastCandle.close : 0);
 
-      // Update latest candle close/high/low with fresher Coinbase spot tick if applicable
+      // Update or open the exact timeframe bucket with fresher Coinbase spot tick if applicable
       if (coinbaseSpot && lastCandle) {
-        lastCandle.close = coinbaseSpot;
-        lastCandle.high = Math.max(lastCandle.high, coinbaseSpot);
-        lastCandle.low = Math.min(lastCandle.low, coinbaseSpot);
+        const { bucketTime } = getCandleBucketBounds(nowSec, interval);
+        const effectiveBucket =
+          interval === '1D'
+            ? Math.floor(nowSec / 86400) === Math.floor(lastCandle.time / 86400)
+              ? lastCandle.time
+              : bucketTime
+            : interval === '1W'
+            ? getCandleBucketBounds(lastCandle.time, '1W').bucketTime === bucketTime
+              ? lastCandle.time
+              : bucketTime
+            : bucketTime;
+
+        if (effectiveBucket > lastCandle.time) {
+          lastCandle = {
+            time: effectiveBucket,
+            open: lastCandle.close,
+            high: Math.max(lastCandle.close, coinbaseSpot),
+            low: Math.min(lastCandle.close, coinbaseSpot),
+            close: coinbaseSpot,
+            volume: 0,
+          };
+          candles.push(lastCandle);
+        } else if (effectiveBucket === lastCandle.time) {
+          lastCandle.close = coinbaseSpot;
+          lastCandle.high = Math.max(lastCandle.high, coinbaseSpot);
+          lastCandle.low = Math.min(lastCandle.low, coinbaseSpot);
+        }
       }
 
       const prevClose =
@@ -1391,6 +1622,11 @@ async function startServer() {
       const hasMoreHistory =
         Boolean(resolved.coinbasePair && interval !== '1D' && interval !== '1W') ||
         interval === '1m';
+      const marketOpen =
+        resolved.assetClass === 'crypto' ||
+        (!schedClosed &&
+          meta.marketState !== 'CLOSED' &&
+          !isMarketTimeStale(resolved.assetClass, meta.regularMarketTime ?? lastCandle?.time));
 
       res.json({
         symbol: resolved.yahooSymbol,
@@ -1411,6 +1647,7 @@ async function startServer() {
         volume: meta.regularMarketVolume ?? (lastCandle ? lastCandle.volume : 0),
         interval,
         hasMoreHistory,
+        marketOpen,
         updatedAt: new Date().toISOString(),
         candles,
       });
@@ -1505,9 +1742,37 @@ async function startServer() {
     let closed = false;
     let inFlight = false;
     let lastPrice: number | null = null;
+    let lastPausedCheckAt = 0;
+
+    const sendClosedNotice = () => {
+      if (closed) return;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const { bucketTime, nextCloseTime } = getCandleBucketBounds(nowSec, interval);
+      res.write(
+        `data: ${JSON.stringify({
+          symbol: resolved.yahooSymbol,
+          serverTime: nowSec,
+          marketOpen: false,
+          bucketTime,
+          nextCloseTime,
+          tickDirection: 'flat',
+          source: 'Market Closed',
+        })}\n\n`
+      );
+    };
 
     const pushTick = async () => {
       if (closed || inFlight) return;
+      if (isMarketClosedBySchedule(resolved.assetClass)) {
+        if (lastPausedCheckAt === 0) {
+          lastPausedCheckAt = Date.now();
+          sendClosedNotice();
+        }
+        return;
+      }
+      if (lastPausedCheckAt > 0 && Date.now() - lastPausedCheckAt < 30_000) {
+        return;
+      }
       inFlight = true;
       try {
         const tickData = await fetchLiveTickData(resolved);
@@ -1516,6 +1781,28 @@ async function startServer() {
         const nowSec = Math.floor(Date.now() / 1000);
         const { bucketTime, nextCloseTime } = getCandleBucketBounds(nowSec, interval);
 
+        if (!tickData.marketOpen) {
+          lastPausedCheckAt = Date.now();
+          res.write(
+            `data: ${JSON.stringify({
+              symbol: resolved.yahooSymbol,
+              price: tickData.price,
+              bid: tickData.bid,
+              ask: tickData.ask,
+              volume: tickData.volume,
+              serverTime: nowSec,
+              marketTime: tickData.marketTime,
+              marketOpen: false,
+              bucketTime,
+              nextCloseTime,
+              tickDirection: 'flat',
+              source: tickData.source,
+            })}\n\n`
+          );
+          return;
+        }
+
+        lastPausedCheckAt = 0;
         let tickDirection: 'up' | 'down' | 'flat' = 'flat';
         if (lastPrice !== null) {
           if (tickData.price > lastPrice) tickDirection = 'up';
@@ -1531,6 +1818,7 @@ async function startServer() {
           volume: tickData.volume,
           serverTime: nowSec,
           marketTime: tickData.marketTime,
+          marketOpen: true,
           bucketTime,
           nextCloseTime,
           tickDirection,
@@ -1583,6 +1871,13 @@ async function startServer() {
     const results = await Promise.all(
       symbols.map(async (rawSym) => {
         const resolved = resolveSymbol(rawSym);
+        const symClosed = isMarketClosedBySchedule(resolved.assetClass);
+        if (symClosed) {
+          const cachedClosed = closedSymbolQuoteCache.get(resolved.yahooSymbol);
+          if (cachedClosed && cachedClosed.expiresAt > Date.now()) {
+            return { ...cachedClosed.quote, querySymbol: rawSym };
+          }
+        }
         try {
           const exSummary = resolved.exnessSymbol
             ? getCachedExnessQuoteSummary(resolved.exnessSymbol)
@@ -1599,7 +1894,7 @@ async function startServer() {
               const change = price - prevClose;
               const changePercent = prevClose > 0 ? (change / prevClose) * 100 : 0;
 
-              return {
+              const qObj = {
                 querySymbol: rawSym,
                 symbol: resolved.yahooSymbol,
                 displaySymbol: resolved.displaySymbol,
@@ -1612,11 +1907,18 @@ async function startServer() {
                 changePercent,
                 sparkline: exSummary.sparkline,
               };
+              if (symClosed) {
+                closedSymbolQuoteCache.set(resolved.yahooSymbol, {
+                  expiresAt: Date.now() + 15 * 60_000,
+                  quote: qObj,
+                });
+              }
+              return qObj;
             }
           }
 
           const [{ meta, candles }, coinbaseSpot] = await Promise.all([
-            fetchYahooChart(resolved.yahooSymbol, '15m', '5d'),
+            fetchYahooChart(resolved.yahooSymbol, '15m', '5d', resolved.assetClass),
             resolved.coinbasePair ? fetchCoinbaseSpot(resolved.coinbasePair) : Promise.resolve(null),
           ]);
           const last = candles[candles.length - 1];
@@ -1638,7 +1940,7 @@ async function startServer() {
           const change = price - prevClose;
           const changePercent = prevClose > 0 ? (change / prevClose) * 100 : 0;
 
-          return {
+          const qObj = {
             querySymbol: rawSym,
             symbol: resolved.yahooSymbol,
             displaySymbol: resolved.displaySymbol,
@@ -1654,6 +1956,13 @@ async function startServer() {
             changePercent,
             sparkline: candles.slice(-24).map((c) => c.close),
           };
+          if (symClosed) {
+            closedSymbolQuoteCache.set(resolved.yahooSymbol, {
+              expiresAt: Date.now() + 15 * 60_000,
+              quote: qObj,
+            });
+          }
+          return qObj;
         } catch {
           return null;
         }
@@ -1779,8 +2088,9 @@ async function startServer() {
   app.listen(port, '0.0.0.0', () => {
     console.log(`Ledgerline Market Terminal listening on http://0.0.0.0:${port}`);
     warmExnessCacheInBackground(['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'XAGUSD', 'USOIL']);
-    // Continuously record live Swissquote Spot 1m OHLC candles in background
+    // Continuously record live Swissquote Spot 1m OHLC candles in background (only when FX/Metals market is open)
     setInterval(() => {
+      if (isMarketClosedBySchedule('forex')) return;
       for (const [exSym, sqPair] of Object.entries(SWISSQUOTE_PAIRS_BY_EXNESS)) {
         void getSwissquoteSpotCached(sqPair, exSym);
       }

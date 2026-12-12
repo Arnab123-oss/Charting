@@ -60,6 +60,7 @@ import {
   formatOrderflowCompact,
   renderOrderflowOverlay,
 } from '../utils/orderflow';
+import { isMarketClosedBySchedule } from '../utils/marketHours';
 
 interface TradingChartProps {
   symbol: string;
@@ -90,6 +91,7 @@ interface TradingChartProps {
   onDeleteSelectedDrawing: () => void;
   latestTick: LiveTickEvent | null;
   liveStreaming: boolean;
+  marketOpen?: boolean;
   loading: boolean;
   settings: ChartSettings;
   onAddPriceLevel: (price: number) => void;
@@ -207,6 +209,82 @@ function buildReadout(c: OhlcvCandle): CrosshairReadout {
   };
 }
 
+function sanitizeCandlesForInterval(
+  list: OhlcvCandle[],
+  interval: ChartInterval,
+  assetClass: AssetClass
+): OhlcvCandle[] {
+  if (list.length === 0) return [];
+  const isSessionEquity = assetClass === 'stock' || assetClass === 'index';
+
+  if (
+    interval === '1m' ||
+    interval === '5m' ||
+    interval === '15m' ||
+    interval === '4h' ||
+    (interval === '1h' && !isSessionEquity)
+  ) {
+    const map = new Map<number, OhlcvCandle>();
+    for (const c of list) {
+      const bucketTime = getCandleBucketBounds(c.time, interval).bucketTime;
+      const prev = map.get(bucketTime);
+      if (!prev) {
+        map.set(bucketTime, { ...c, time: bucketTime });
+      } else {
+        prev.high = Math.max(prev.high, c.high);
+        prev.low = Math.min(prev.low, c.low);
+        prev.close = c.close;
+        if (c.time === bucketTime) {
+          prev.volume += c.volume;
+        } else if (c.volume > prev.volume) {
+          prev.volume = c.volume;
+        }
+        if (typeof c.buyVol === 'number') prev.buyVol = (prev.buyVol ?? 0) + c.buyVol;
+        if (typeof c.sellVol === 'number') prev.sellVol = (prev.sellVol ?? 0) + c.sellVol;
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.time - b.time);
+  }
+
+  if (interval === '1D' || interval === '1W') {
+    const map = new Map<number, OhlcvCandle>();
+    for (const c of list) {
+      const key =
+        interval === '1D'
+          ? Math.floor(c.time / 86400) * 86400
+          : getCandleBucketBounds(c.time, '1W').bucketTime;
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, {
+          ...c,
+          time: !isSessionEquity && c.time % 86400 !== 0 ? key : c.time,
+        });
+      } else {
+        prev.high = Math.max(prev.high, c.high);
+        prev.low = Math.min(prev.low, c.low);
+        prev.close = c.close;
+        if (c.volume > prev.volume) prev.volume = c.volume;
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.time - b.time);
+  }
+
+  // Session equity/index 1h: merge off-grid live ticks into active trading hour
+  const out: OhlcvCandle[] = [];
+  for (const c of list) {
+    const prev = out[out.length - 1];
+    if (prev && c.time - prev.time < 3600 && (c.time % 300 !== 0 || c.volume === 0)) {
+      prev.high = Math.max(prev.high, c.high);
+      prev.low = Math.min(prev.low, c.low);
+      prev.close = c.close;
+      if (c.volume > prev.volume) prev.volume = c.volume;
+    } else if (!prev || c.time > prev.time) {
+      out.push({ ...c });
+    }
+  }
+  return out;
+}
+
 export const TradingChart: React.FC<TradingChartProps> = ({
   symbol,
   displaySymbol,
@@ -231,6 +309,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   onDeleteSelectedDrawing,
   latestTick,
   liveStreaming,
+  marketOpen = true,
   loading,
   settings,
   onAddPriceLevel,
@@ -317,6 +396,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const [priceTagY, setPriceTagY] = useState<number | null>(null);
   const [tickPulse, setTickPulse] = useState<'up' | 'down' | null>(null);
   const [isScrolledLeft, setIsScrolledLeft] = useState(false);
+  const isScrolledLeftRef = useRef(false);
   const [isAtEarliestEdge, setIsAtEarliestEdge] = useState(false);
 
   // Drawing draft states
@@ -802,19 +882,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     onDeleteSelectedDrawing,
   ]);
 
-  // High-precision 250ms clock ticker so candle-close countdown never skips a second
+  // High-precision 250ms clock ticker so candle-close countdown stays locked to exact timeframe boundaries
   useEffect(() => {
-    const step = INTERVAL_SECONDS[interval];
     const timer = window.setInterval(() => {
       const current = Math.floor(Date.now() / 1000);
       setNowSec(current);
-      setNextCloseTime((prev) => {
-        if (current >= prev) {
-          const stepsAhead = Math.floor((current - prev) / step) + 1;
-          return prev + stepsAhead * step;
-        }
-        return prev;
-      });
+      const exactNext = getCandleBucketBounds(current, interval).nextCloseTime;
+      setNextCloseTime((prev) => (prev !== exactNext ? exactNext : prev));
     }, 250);
     return () => window.clearInterval(timer);
   }, [interval]);
@@ -830,12 +904,21 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const el = containerRef.current;
     if (!el) return;
 
+    const marketKey = `${symbol}:${interval}`;
     const cutoff = replayCutoffIndexRef.current;
-    const sourceCandles =
+    const rawSource =
       cutoff !== null && cutoff >= 0 && cutoff < candles.length
         ? candles.slice(0, cutoff + 1)
         : candles;
-    const cloned = sourceCandles.map((c) => ({ ...c }));
+    const sourceCandles = sanitizeCandlesForInterval(rawSource, interval, assetClass);
+    const prevWorking =
+      prevMarketKeyRef.current === marketKey ? workingCandlesRef.current : [];
+    const firstSourceTime = sourceCandles[0]?.time ?? Infinity;
+    const earlierPreserved =
+      cutoff === null
+        ? prevWorking.filter((c) => c.time < firstSourceTime)
+        : [];
+    const cloned = [...earlierPreserved, ...sourceCandles].map((c) => ({ ...c }));
     workingCandlesRef.current = cloned;
     prevReplayCutoffRef.current = cutoff;
     lastAppliedBatchNonceRef.current = 0;
@@ -848,21 +931,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     candleByTimeRef.current = map;
 
     const last = cloned[cloned.length - 1];
+    const nowInit = Math.floor(Date.now() / 1000);
+    setNextCloseTime(getCandleBucketBounds(nowInit, interval).nextCloseTime);
     if (last) {
       livePriceRef.current = last.close;
       setLiveReadout(buildReadout(last));
-
-      const now = Math.floor(Date.now() / 1000);
-      const step = INTERVAL_SECONDS[interval];
-      if (now < last.time + step) {
-        setNextCloseTime(last.time + step);
-      } else {
-        setNextCloseTime(getCandleBucketBounds(now, interval).nextCloseTime);
-      }
     } else {
       livePriceRef.current = null;
       setLiveReadout(null);
-      setNextCloseTime(getCandleBucketBounds(Math.floor(Date.now() / 1000), interval).nextCloseTime);
     }
 
     const curSettings = settingsRef.current;
@@ -1204,7 +1280,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
 
     // Show comfortable latest ~180 candles on initial open (or 24 when orderflow enabled), or preserve user's panned range
-    const marketKey = `${symbol}:${interval}`;
     const justEnabledOrderflow = isOrderflowEnabled && !prevOrderflowActiveRef.current;
     prevOrderflowActiveRef.current = isOrderflowEnabled;
 
@@ -1221,6 +1296,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       prevMarketKeyRef.current = marketKey;
       const initRange = chart.timeScale().getVisibleLogicalRange();
       savedRangeRef.current = initRange;
+      isScrolledLeftRef.current = false;
       setIsScrolledLeft(false);
       setIsAtEarliestEdge(Boolean(initRange && initRange.from <= 15));
     } else if (cloned.length > 0) {
@@ -1234,8 +1310,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           };
         }
       }
-      chart.timeScale().setVisibleLogicalRange(savedRangeRef.current);
-      setIsAtEarliestEdge(Boolean(savedRangeRef.current && savedRangeRef.current.from <= 15));
+      const curRange = savedRangeRef.current;
+      if (curRange && curRange.to > 1 && curRange.from < cloned.length - 1) {
+        chart.timeScale().setVisibleLogicalRange(curRange);
+        setIsAtEarliestEdge(curRange.from <= 15);
+      } else {
+        const span = isOrderflowEnabled ? 24 : 180;
+        const fallbackRange: LogicalRange = {
+          from: Math.max(0, cloned.length - span) as Logical,
+          to: (cloned.length + (isOrderflowEnabled ? 2 : 6)) as Logical,
+        };
+        savedRangeRef.current = fallbackRange;
+        chart.timeScale().setVisibleLogicalRange(fallbackRange);
+        setIsAtEarliestEdge(fallbackRange.from <= 15);
+      }
     }
 
     chart.subscribeCrosshairMove((param) => {
@@ -1269,7 +1357,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       } else {
         setIsAtEarliestEdge(false);
       }
-      setIsScrolledLeft(chart.timeScale().scrollPosition() < -2);
+      const scrolledLeft = chart.timeScale().scrollPosition() < -2;
+      isScrolledLeftRef.current = scrolledLeft;
+      setIsScrolledLeft(scrolledLeft);
       requestAnimationFrame(() => {
         syncPriceTagCoordinate();
         renderOverlayRef.current();
@@ -1494,10 +1584,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const current = workingCandlesRef.current;
     if (!chart || !mainSeries || current.length === 0) return;
 
+    const sanitizedBatch = sanitizeCandlesForInterval(
+      olderCandlesBatch.candles,
+      interval,
+      assetClass
+    );
     const earliestExisting = current[0].time;
     const seen = new Set<number>();
     const olderClean: OhlcvCandle[] = [];
-    for (const c of olderCandlesBatch.candles) {
+    for (const c of sanitizedBatch) {
       if (c.time < earliestExisting && !seen.has(c.time)) {
         seen.add(c.time);
         olderClean.push({ ...c });
@@ -1744,7 +1839,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
   // Apply every real-time tick in-place across the active timeframe without resetting zoom/pan
   useEffect(() => {
-    if (!latestTick || isReplayModeRef.current) return;
+    if (
+      !latestTick ||
+      latestTick.marketOpen === false ||
+      !marketOpen ||
+      typeof latestTick.price !== 'number' ||
+      isReplayModeRef.current
+    ) {
+      return;
+    }
     if (latestTick.symbol.toUpperCase() !== symbol.toUpperCase()) return;
 
     const mainSeries = mainSeriesRef.current;
@@ -1754,16 +1857,49 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const last = list[list.length - 1];
     const step = INTERVAL_SECONDS[interval];
     const now = latestTick.serverTime;
+    const isSessionEquity = assetClass === 'stock' || assetClass === 'index';
 
-    const elapsedSteps = Math.max(0, Math.floor((now - last.time) / step));
-    const candidateTime = last.time + elapsedSteps * step;
+    const { bucketTime: rawBucketTime, nextCloseTime: bucketNextClose } =
+      getCandleBucketBounds(now, interval);
+
+    let candidateTime = rawBucketTime;
+    let lastBucketTime = getCandleBucketBounds(last.time, interval).bucketTime;
+    let effectiveNextClose = bucketNextClose;
+
+    if (interval === '1D') {
+      const sameUtcDay = Math.floor(now / 86400) === Math.floor(last.time / 86400);
+      candidateTime = sameUtcDay ? last.time : rawBucketTime;
+      lastBucketTime = last.time;
+    } else if (interval === '1W') {
+      const lastWeek = getCandleBucketBounds(last.time, '1W').bucketTime;
+      candidateTime = lastWeek === rawBucketTime ? last.time : rawBucketTime;
+      lastBucketTime = lastWeek;
+    } else if (interval === '1h' && isSessionEquity) {
+      const sessionOffset = last.time % 3600;
+      const shifted = Math.floor((now - sessionOffset) / 3600) * 3600 + sessionOffset;
+      candidateTime = shifted;
+      lastBucketTime = last.time;
+      effectiveNextClose = shifted + 3600;
+    }
+
+    const elapsedSteps =
+      candidateTime > last.time
+        ? Math.max(1, Math.round((candidateTime - lastBucketTime) / step))
+        : 0;
 
     const marketLag = latestTick.marketTime ? now - latestTick.marketTime : 0;
     const isMarketActive =
-      assetClass === 'crypto' || marketLag <= Math.max(step, 900);
+      assetClass === 'crypto' ||
+      (!isMarketClosedBySchedule(assetClass, now * 1000) &&
+        marketLag <= Math.max(step, 900));
 
-    // If multiple bars were missed (e.g. tab backgrounded or Exness archive lag), trigger silent exact OHLC backfill
-    if (elapsedSteps > 1 && isMarketActive && candidateTime > last.time) {
+    // Only trigger silent backfill when market is actively trading and user is near the latest bars
+    if (
+      elapsedSteps > 1 &&
+      isMarketActive &&
+      candidateTime > last.time &&
+      !isScrolledLeftRef.current
+    ) {
       onRequestSilentRefreshRef.current?.();
       if (elapsedSteps > 30) {
         return;
@@ -1832,10 +1968,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       (latestTick.tickDirection === 'flat' && latestTick.price >= last.close);
 
     if (elapsedSteps > 0 && isMarketActive && candidateTime > last.time) {
-      // Fill any intermediate skipped bar timestamps sequentially before opening candidateTime
+      // Fill any intermediate skipped aligned bar timestamps sequentially before opening candidateTime
       for (let k = 1; k < elapsedSteps; k++) {
+        const fillTime = lastBucketTime + k * step;
+        if (fillTime <= last.time || fillTime >= candidateTime) continue;
         const fillBar: OhlcvCandle = {
-          time: last.time + k * step,
+          time: fillTime,
           open: last.close,
           high: last.close,
           low: last.close,
@@ -1859,7 +1997,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         sellVol: isBuyTick ? 0 : 1,
       };
       list.push(activeCandle);
-      setNextCloseTime(candidateTime + step);
+      setNextCloseTime(effectiveNextClose);
       openedNewBar = true;
     } else {
       const prevTotals =
@@ -1884,11 +2022,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         sellVol: prevTotals.sellVol + sellAdd,
       };
       list[list.length - 1] = activeCandle;
-      if (isMarketActive && now < last.time + step) {
-        setNextCloseTime(last.time + step);
-      } else {
-        setNextCloseTime(latestTick.nextCloseTime);
-      }
+      setNextCloseTime(effectiveNextClose);
     }
 
     livePriceRef.current = activeCandle.close;
@@ -1918,7 +2052,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       syncPriceTagCoordinate();
       renderOverlayRef.current();
     });
-  }, [latestTick, symbol, interval, chartStyle, assetClass, syncPriceTagCoordinate]);
+  }, [latestTick, marketOpen, symbol, interval, chartStyle, assetClass, syncPriceTagCoordinate]);
 
   useEffect(() => {
     if (!tickPulse) return;
@@ -2474,6 +2608,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             <span className="font-mono text-[10px] font-semibold tracking-wider text-amber-400">
               REPLAY
             </span>
+          ) : !marketOpen ? (
+            <span className="font-mono text-[10px] font-semibold tracking-wider text-amber-500">
+              CLOSED
+            </span>
           ) : (
             liveStreaming && (
               <span
@@ -2567,7 +2705,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 </span>
               </>
             )}
-            {settings.showCountdown && !isReplayMode && (
+            {settings.showCountdown && !isReplayMode && marketOpen && (
               <span style={{ color: legendLabelColor }}>
                 Close{' '}
                 <span
@@ -2939,7 +3077,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             <div
               className="pointer-events-none absolute right-0.5 z-[22] flex min-w-[78px] flex-col items-end rounded-l px-1.5 py-0.5 font-mono leading-tight tabular-nums"
               style={{
-                top: `${Math.round(priceTagY - (settings.showCountdown && !isReplayMode ? 12 : 8))}px`,
+                top: `${Math.round(
+                  priceTagY - (settings.showCountdown && !isReplayMode && marketOpen ? 12 : 8)
+                )}px`,
                 backgroundColor: tagBg,
                 color: tagTextColor,
                 border: tagBorder,
@@ -2949,7 +3089,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               <span className="text-[11px] font-semibold">
                 {formatMarketPrice(liveReadout.close, assetClass, symbol)}
               </span>
-              {settings.showCountdown && !isReplayMode && (
+              {settings.showCountdown && !isReplayMode && marketOpen && (
                 <span
                   className="text-[10px] font-medium"
                   style={{ color: tagCountdownColor }}

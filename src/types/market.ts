@@ -33,6 +33,7 @@ export interface MarketChartPayload {
   volume: number;
   interval: ChartInterval;
   hasMoreHistory?: boolean;
+  marketOpen?: boolean;
   updatedAt: string;
   candles: OhlcvCandle[];
 }
@@ -47,12 +48,13 @@ export interface MarketHistoryPayload {
 
 export interface LiveTickEvent {
   symbol: string;
-  price: number;
+  price?: number;
   bid?: number;
   ask?: number;
   volume?: number;
   serverTime: number; // Unix seconds
   marketTime?: number; // Exchange last trade unix seconds
+  marketOpen?: boolean;
   bucketTime: number; // Current candle open unix seconds
   nextCloseTime: number; // Current candle close unix seconds
   tickDirection: 'up' | 'down' | 'flat';
