@@ -1,4 +1,4 @@
-import { AssetClass } from '../types/market';
+import type { AssetClass } from '../types/market.ts';
 
 export function inferAssetClass(symbol: string): AssetClass {
   const s = symbol.trim().toUpperCase();

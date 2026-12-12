@@ -2067,7 +2067,7 @@ async function startServer() {
     res.json({ results: aliasMatches.slice(0, 14) });
   });
 
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' || Boolean(process.env.RAILWAY_ENVIRONMENT)) {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
