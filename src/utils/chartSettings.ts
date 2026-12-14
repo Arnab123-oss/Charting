@@ -304,3 +304,77 @@ export function createChartTimeFormatters(timezone: string): ChartTimeFormatters
     badgeText: opt.offsetLabel ? `${opt.shortLabel} (${opt.offsetLabel})` : opt.shortLabel,
   };
 }
+
+function getZonedDateParts(
+  ms: number,
+  timezone: string
+): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const safeTz = getTimezoneOption(timezone).id;
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: safeTz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = fmt.formatToParts(new Date(ms));
+  const map: Record<string, number> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') {
+      map[p.type] = Number(p.value);
+    }
+  }
+  return {
+    year: map.year ?? 1970,
+    month: map.month ?? 1,
+    day: map.day ?? 1,
+    hour: (map.hour ?? 0) === 24 ? 0 : map.hour ?? 0,
+    minute: map.minute ?? 0,
+    second: map.second ?? 0,
+  };
+}
+
+export function zonedDateTimeToUnixSec(
+  dateStr: string,
+  timeStr: string,
+  timezone: string
+): number | null {
+  const dateParts = dateStr.trim().split('-').map(Number);
+  if (dateParts.length !== 3 || dateParts.some((n) => !Number.isFinite(n))) return null;
+  const [year, month, day] = dateParts;
+
+  const cleanTime = (timeStr || '00:00').trim();
+  const timeParts = cleanTime.split(':').map(Number);
+  const hour = Number.isFinite(timeParts[0]) ? timeParts[0] : 0;
+  const minute = Number.isFinite(timeParts[1]) ? timeParts[1] : 0;
+  const second = Number.isFinite(timeParts[2]) ? timeParts[2] : 0;
+
+  const targetUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (!Number.isFinite(targetUtc)) return null;
+
+  let guess = targetUtc;
+  for (let i = 0; i < 2; i++) {
+    const z = getZonedDateParts(guess, timezone);
+    const zonedAsUtc = Date.UTC(z.year, z.month - 1, z.day, z.hour, z.minute, z.second);
+    const diff = zonedAsUtc - targetUtc;
+    guess -= diff;
+  }
+
+  return Math.floor(guess / 1000);
+}
+
+export function formatUnixToZonedDateTime(
+  unixSec: number,
+  timezone: string
+): { date: string; time: string } {
+  const z = getZonedDateParts(unixSec * 1000, timezone);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    date: `${z.year}-${pad(z.month)}-${pad(z.day)}`,
+    time: `${pad(z.hour)}:${pad(z.minute)}`,
+  };
+}
+

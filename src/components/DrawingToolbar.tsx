@@ -7,6 +7,7 @@ import {
   MousePointer2,
   Palette,
   PenTool,
+  Redo2,
   Ruler,
   SeparatorVertical,
   SlidersHorizontal,
@@ -22,11 +23,14 @@ interface DrawingToolbarProps {
   drawingColor: string;
   hasSelection: boolean;
   drawingCount: number;
+  canUndo?: boolean;
+  canRedo?: boolean;
   isLightTheme?: boolean;
   onSelectTool: (tool: DrawingToolId) => void;
   onSelectColor: (color: string) => void;
   onDeleteSelected: () => void;
   onUndoLast: () => void;
+  onRedo?: () => void;
   onClearAll: () => void;
 }
 
@@ -199,11 +203,14 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
   drawingColor,
   hasSelection,
   drawingCount,
+  canUndo,
+  canRedo = false,
   isLightTheme = false,
   onSelectTool,
   onSelectColor,
   onDeleteSelected,
   onUndoLast,
+  onRedo,
   onClearAll,
 }) => {
   const asideRef = useRef<HTMLElement>(null);
@@ -493,11 +500,11 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
           <button
             type="button"
             onClick={onUndoLast}
-            disabled={drawingCount === 0}
-            title="Undo last drawing"
-            aria-label="Undo last drawing"
+            disabled={!(canUndo ?? drawingCount > 0)}
+            title="Undo (Ctrl+Z)"
+            aria-label="Undo drawing action"
             className={`flex h-7.5 w-9.5 items-center justify-center rounded-md transition-colors ${
-              drawingCount > 0
+              canUndo ?? drawingCount > 0
                 ? isLightTheme
                   ? 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
                   : 'text-slate-400 hover:bg-[#1E222D] hover:text-slate-100'
@@ -508,6 +515,26 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
           >
             <Undo2 className="h-4 w-4" />
           </button>
+          {onRedo && (
+            <button
+              type="button"
+              onClick={onRedo}
+              disabled={!canRedo}
+              title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+              aria-label="Redo drawing action"
+              className={`flex h-7.5 w-9.5 items-center justify-center rounded-md transition-colors ${
+                canRedo
+                  ? isLightTheme
+                    ? 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                    : 'text-slate-400 hover:bg-[#1E222D] hover:text-slate-100'
+                  : isLightTheme
+                  ? 'cursor-not-allowed text-slate-300'
+                  : 'cursor-not-allowed text-slate-600'
+              }`}
+            >
+              <Redo2 className="h-4 w-4" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onClearAll}

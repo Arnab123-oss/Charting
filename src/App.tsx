@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { ChartSettingsModal } from './components/ChartSettingsModal';
 import { DrawingToolbar } from './components/DrawingToolbar';
+import { GoToDateModal } from './components/GoToDateModal';
 import { SavedLayoutsDrawer } from './components/SavedLayoutsDrawer';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
 import { TradingChart } from './components/TradingChart';
@@ -96,6 +97,45 @@ const INDICATORS: { id: IndicatorId; label: string; fullLabel: string }[] = [
   { id: 'rsi', label: 'RSI(14)', fullLabel: 'RSI (14)' },
   { id: 'orderflow', label: 'Orderflow', fullLabel: 'Orderflow Footprint' },
 ];
+
+function cloneDrawingsList(list: ChartDrawing[]): ChartDrawing[] {
+  return list.map((d) => ({
+    ...d,
+    points: d.points.map((p) => ({ ...p })),
+  }));
+}
+
+function parseIntervalQuery(raw: string): ChartInterval | null {
+  const clean = raw.trim().toLowerCase();
+  switch (clean) {
+    case '1':
+    case '1m':
+      return '1m';
+    case '5':
+    case '5m':
+      return '5m';
+    case '15':
+    case '15m':
+      return '15m';
+    case '60':
+    case '1h':
+    case 'h':
+      return '1h';
+    case '4':
+    case '240':
+    case '4h':
+      return '4h';
+    case '1d':
+    case 'd':
+    case '1440':
+      return '1D';
+    case '1w':
+    case 'w':
+      return '1W';
+    default:
+      return null;
+  }
+}
 
 export default function App() {
   const [activeSymbol, setActiveSymbol] = useState<string>('GC=F');
@@ -191,6 +231,14 @@ export default function App() {
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchMode, setSearchMode] = useState<'switch' | 'add-tab'>('switch');
+  const [searchInitialQuery, setSearchInitialQuery] = useState('');
+  const [intervalPrompt, setIntervalPrompt] = useState<{ query: string } | null>(null);
+  const [goToDateOpen, setGoToDateOpen] = useState(false);
+  const [isHistoricalJump, setIsHistoricalJump] = useState(false);
+  const [focusTimeRequest, setFocusTimeRequest] = useState<{
+    time: number;
+    nonce: number;
+  } | null>(null);
   const [watchlistOpen, setWatchlistOpen] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('ledgerline_watchlist_open_v1');
@@ -249,6 +297,64 @@ export default function App() {
   );
   const isReplayActiveRef = useRef(false);
   isReplayActiveRef.current = replayPhase !== 'off';
+  const isHistoricalJumpRef = useRef(false);
+  isHistoricalJumpRef.current = isHistoricalJump;
+
+  const drawingsRef = useRef<ChartDrawing[]>(drawings);
+  drawingsRef.current = drawings;
+  const undoStackRef = useRef<ChartDrawing[][]>([]);
+  const redoStackRef = useRef<ChartDrawing[][]>([]);
+  const [historyCounts, setHistoryCounts] = useState<{ undo: number; redo: number }>({
+    undo: 0,
+    redo: 0,
+  });
+
+  const syncHistoryCounts = useCallback(() => {
+    setHistoryCounts({
+      undo: undoStackRef.current.length,
+      redo: redoStackRef.current.length,
+    });
+  }, []);
+
+  const commitDrawingsChange = useCallback(
+    (updater: (prev: ChartDrawing[]) => ChartDrawing[]) => {
+      const prev = drawingsRef.current;
+      const next = updater(prev);
+      if (JSON.stringify(prev) === JSON.stringify(next)) return;
+      undoStackRef.current = [...undoStackRef.current.slice(-59), cloneDrawingsList(prev)];
+      redoStackRef.current = [];
+      drawingsRef.current = next;
+      setDrawings(next);
+      syncHistoryCounts();
+    },
+    [syncHistoryCounts]
+  );
+
+  const handleUndoDrawings = useCallback(() => {
+    if (undoStackRef.current.length === 0) return;
+    const prevSnapshot = undoStackRef.current[undoStackRef.current.length - 1];
+    undoStackRef.current = undoStackRef.current.slice(0, -1);
+    redoStackRef.current = [...redoStackRef.current.slice(-59), cloneDrawingsList(drawingsRef.current)];
+    drawingsRef.current = prevSnapshot;
+    setDrawings(prevSnapshot);
+    setSelectedDrawingId((curId) =>
+      curId && prevSnapshot.some((d) => d.id === curId) ? curId : null
+    );
+    syncHistoryCounts();
+  }, [syncHistoryCounts]);
+
+  const handleRedoDrawings = useCallback(() => {
+    if (redoStackRef.current.length === 0) return;
+    const nextSnapshot = redoStackRef.current[redoStackRef.current.length - 1];
+    redoStackRef.current = redoStackRef.current.slice(0, -1);
+    undoStackRef.current = [...undoStackRef.current.slice(-59), cloneDrawingsList(drawingsRef.current)];
+    drawingsRef.current = nextSnapshot;
+    setDrawings(nextSnapshot);
+    setSelectedDrawingId((curId) =>
+      curId && nextSnapshot.some((d) => d.id === curId) ? curId : null
+    );
+    syncHistoryCounts();
+  }, [syncHistoryCounts]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -385,18 +491,129 @@ export default function App() {
       : '#0B0E14';
   }, [chartSettings]);
 
-  // Keyboard shortcut Cmd/Ctrl+K for Symbol Search
+  // Global keyboard shortcuts: Cmd/Ctrl+K Search, Ctrl+Z/Y Undo/Redo, Alt+G Go to Date, digits -> Timeframe, letters -> Symbol Search
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setIntervalPrompt(null);
         setSearchMode('switch');
+        setSearchInitialQuery('');
         setSearchOpen((prev) => !prev);
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+      if (isEditable) return;
+
+      const modalBlocking = searchOpen || settingsOpen || goToDateOpen;
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'g') {
+        if (modalBlocking) return;
+        e.preventDefault();
+        setIntervalPrompt(null);
+        setGoToDateOpen(true);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'z' && !e.shiftKey) {
+          if (modalBlocking) return;
+          e.preventDefault();
+          handleUndoDrawings();
+          return;
+        }
+        if ((lower === 'y' && !e.shiftKey) || (lower === 'z' && e.shiftKey)) {
+          if (modalBlocking) return;
+          e.preventDefault();
+          handleRedoDrawings();
+          return;
+        }
+        return;
+      }
+
+      if (modalBlocking || e.altKey) return;
+
+      if (intervalPrompt) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setIntervalPrompt(null);
+          return;
+        }
+        if (e.key === 'Backspace') {
+          e.preventDefault();
+          setIntervalPrompt((prev) =>
+            prev && prev.query.length > 1 ? { query: prev.query.slice(0, -1) } : null
+          );
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const parsed = parseIntervalQuery(intervalPrompt.query);
+          if (parsed) {
+            setIntervalState(parsed);
+          }
+          setIntervalPrompt(null);
+          return;
+        }
+        if (/^[0-9mhdw]$/i.test(e.key)) {
+          e.preventDefault();
+          setIntervalPrompt((prev) => ({
+            query: ((prev?.query ?? '') + e.key).slice(0, 6),
+          }));
+          return;
+        }
+      }
+
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        setChartStyleMenuOpen(false);
+        setIndicatorsMenuOpen(false);
+        setIntervalPrompt({ query: e.key });
+        return;
+      }
+
+      if (/^[a-zA-Z]$/.test(e.key)) {
+        e.preventDefault();
+        setChartStyleMenuOpen(false);
+        setIndicatorsMenuOpen(false);
+        setSearchMode('switch');
+        setSearchInitialQuery(e.key);
+        setSearchOpen(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [
+    searchOpen,
+    settingsOpen,
+    goToDateOpen,
+    intervalPrompt,
+    handleUndoDrawings,
+    handleRedoDrawings,
+  ]);
+
+  // Auto-apply or dismiss quick timeframe prompt
+  useEffect(() => {
+    if (!intervalPrompt) return;
+    const parsed = parseIntervalQuery(intervalPrompt.query);
+    const delay = parsed ? 550 : 1400;
+    const timer = window.setTimeout(() => {
+      if (parsed) {
+        setIntervalState(parsed);
+      }
+      setIntervalPrompt(null);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [intervalPrompt]);
 
   const fetchActiveChart = useCallback(
     async (silent = false) => {
@@ -485,7 +702,13 @@ export default function App() {
   );
 
   const handleRequestSilentRefresh = useCallback(() => {
-    if (!isAssetMarketOpenRef.current || isReplayActiveRef.current) return;
+    if (
+      !isAssetMarketOpenRef.current ||
+      isReplayActiveRef.current ||
+      isHistoricalJumpRef.current
+    ) {
+      return;
+    }
     const nowMs = Date.now();
     if (nowMs - lastSilentRefreshRef.current < 8000) return;
     lastSilentRefreshRef.current = nowMs;
@@ -556,6 +779,72 @@ export default function App() {
     setOlderCandlesBatch(null);
     setReplayPhase('off');
     setReplayCutoffIndex(null);
+    setIsHistoricalJump(false);
+    setFocusTimeRequest(null);
+    fetchActiveChart(false);
+  }, [fetchActiveChart]);
+
+  const handleJumpToDate = useCallback(
+    async (targetSec: number): Promise<string | null> => {
+      const targetSymbol = chartData?.symbol ?? activeSymbol;
+      const currentCandles = chartData?.candles ?? [];
+
+      if (
+        !isHistoricalJumpRef.current &&
+        currentCandles.length > 0 &&
+        targetSec >= currentCandles[0].time &&
+        targetSec <= currentCandles[currentCandles.length - 1].time
+      ) {
+        setFocusTimeRequest((prev) => ({ time: targetSec, nonce: (prev?.nonce ?? 0) + 1 }));
+        return null;
+      }
+
+      try {
+        const res = await fetch(
+          `/api/market/jump-to-date?symbol=${encodeURIComponent(
+            targetSymbol
+          )}&interval=${encodeURIComponent(interval)}&target=${encodeURIComponent(
+            String(targetSec)
+          )}`
+        );
+        const data = (await res.json()) as {
+          candles?: OhlcvCandle[];
+          hasMore?: boolean;
+          error?: string;
+        };
+        if (!res.ok || data.error || !Array.isArray(data.candles) || data.candles.length === 0) {
+          return (
+            data.error ||
+            'No historical data available for this date on the selected timeframe.'
+          );
+        }
+
+        setReplayPhase('off');
+        setReplayCutoffIndex(null);
+        setOlderCandlesBatch(null);
+        setIsHistoricalJump(true);
+        setHasMoreHistory(Boolean(data.hasMore));
+        setChartData((prev) =>
+          prev
+            ? {
+                ...prev,
+                candles: data.candles!,
+                hasMoreHistory: Boolean(data.hasMore),
+              }
+            : prev
+        );
+        setFocusTimeRequest((prev) => ({ time: targetSec, nonce: (prev?.nonce ?? 0) + 1 }));
+        return null;
+      } catch {
+        return 'Unable to fetch historical data for that date.';
+      }
+    },
+    [chartData, activeSymbol, interval]
+  );
+
+  const handleRestoreLiveFromJump = useCallback(() => {
+    setIsHistoricalJump(false);
+    setFocusTimeRequest(null);
     fetchActiveChart(false);
   }, [fetchActiveChart]);
 
@@ -770,53 +1059,46 @@ export default function App() {
     [drawings, activeDisplaySymbol]
   );
 
-  const handleAddDrawing = useCallback((drawing: ChartDrawing) => {
-    setDrawings((prev) => [...prev, drawing]);
-    setSelectedDrawingId(drawing.id);
-  }, []);
+  const handleAddDrawing = useCallback(
+    (drawing: ChartDrawing) => {
+      commitDrawingsChange((prev) => [...prev, drawing]);
+      setSelectedDrawingId(drawing.id);
+    },
+    [commitDrawingsChange]
+  );
 
-  const handleUpdateDrawing = useCallback((updated: ChartDrawing) => {
-    setDrawings((prev) =>
-      prev.map((d) => (d.id === updated.id ? updated : d))
-    );
-  }, []);
+  const handleUpdateDrawing = useCallback(
+    (updated: ChartDrawing) => {
+      commitDrawingsChange((prev) =>
+        prev.map((d) => (d.id === updated.id ? updated : d))
+      );
+    },
+    [commitDrawingsChange]
+  );
 
   const handleDeleteSelectedDrawing = useCallback(() => {
     if (!selectedDrawingId) return;
-    setDrawings((prev) => prev.filter((d) => d.id !== selectedDrawingId));
+    commitDrawingsChange((prev) => prev.filter((d) => d.id !== selectedDrawingId));
     setSelectedDrawingId(null);
-  }, [selectedDrawingId]);
-
-  const handleUndoLastDrawing = useCallback(() => {
-    setDrawings((prev) => {
-      const idx = [...prev]
-        .reverse()
-        .findIndex((d) => d.symbol.toUpperCase() === activeDisplaySymbol.toUpperCase());
-      if (idx === -1) return prev;
-      const actualIdx = prev.length - 1 - idx;
-      const removed = prev[actualIdx];
-      if (removed?.id === selectedDrawingId) setSelectedDrawingId(null);
-      return [...prev.slice(0, actualIdx), ...prev.slice(actualIdx + 1)];
-    });
-  }, [activeDisplaySymbol, selectedDrawingId]);
+  }, [selectedDrawingId, commitDrawingsChange]);
 
   const handleClearDrawings = useCallback(() => {
-    setDrawings((prev) =>
+    commitDrawingsChange((prev) =>
       prev.filter((d) => d.symbol.toUpperCase() !== activeDisplaySymbol.toUpperCase())
     );
     setSelectedDrawingId(null);
-  }, [activeDisplaySymbol]);
+  }, [activeDisplaySymbol, commitDrawingsChange]);
 
   const handleSelectColor = useCallback(
     (color: string) => {
       setDrawingColor(color);
       if (selectedDrawingId) {
-        setDrawings((prev) =>
+        commitDrawingsChange((prev) =>
           prev.map((d) => (d.id === selectedDrawingId ? { ...d, color } : d))
         );
       }
     },
-    [selectedDrawingId]
+    [selectedDrawingId, commitDrawingsChange]
   );
 
   const activeLayout = useMemo(
@@ -956,60 +1238,63 @@ export default function App() {
     ]
   );
 
-  const handleLoadLayout = useCallback((layout: SavedChartLayout) => {
-    const restoredDrawings = layout.drawings.map((d) => ({
-      ...d,
-      symbol: layout.symbol,
-      points: d.points.map((p) => ({ ...p })),
-    }));
-    const restoredLevels = layout.priceLevels.map((l) => ({
-      ...l,
-      symbol: layout.symbol,
-    }));
+  const handleLoadLayout = useCallback(
+    (layout: SavedChartLayout) => {
+      const restoredDrawings = layout.drawings.map((d) => ({
+        ...d,
+        symbol: layout.symbol,
+        points: d.points.map((p) => ({ ...p })),
+      }));
+      const restoredLevels = layout.priceLevels.map((l) => ({
+        ...l,
+        symbol: layout.symbol,
+      }));
 
-    setDrawings((prev) => [
-      ...prev.filter((d) => d.symbol.toUpperCase() !== layout.symbol.toUpperCase()),
-      ...restoredDrawings,
-    ]);
-    setPriceLevels((prev) => [
-      ...prev.filter((l) => l.symbol.toUpperCase() !== layout.symbol.toUpperCase()),
-      ...restoredLevels,
-    ]);
-    setActiveSymbol(layout.symbol);
-    setIntervalState(layout.interval);
-    setChartStyle(layout.chartStyle);
-    setActiveIndicators([...layout.activeIndicators]);
-    if (layout.settings) {
-      const theme = layout.settings.theme ?? DEFAULT_CHART_SETTINGS.theme;
-      setChartSettings({
-        ...DEFAULT_CHART_SETTINGS,
-        ...layout.settings,
-        borderUpColor:
-          layout.settings.borderUpColor ??
-          layout.settings.upCandleColor ??
-          DEFAULT_CHART_SETTINGS.borderUpColor,
-        borderDownColor:
-          layout.settings.borderDownColor ??
-          layout.settings.downCandleColor ??
-          DEFAULT_CHART_SETTINGS.borderDownColor,
-        showBorders:
-          typeof layout.settings.showBorders === 'boolean'
-            ? layout.settings.showBorders
-            : DEFAULT_CHART_SETTINGS.showBorders,
-        legendTextColor:
-          layout.settings.legendTextColor ??
-          LAYOUT_THEME_PRESETS[theme]?.legendTextColor ??
-          DEFAULT_CHART_SETTINGS.legendTextColor,
-        legendUseCandleColors:
-          typeof layout.settings.legendUseCandleColors === 'boolean'
-            ? layout.settings.legendUseCandleColors
-            : DEFAULT_CHART_SETTINGS.legendUseCandleColors,
-      });
-    }
-    setActiveLayoutId(layout.id);
-    setActiveTool('cursor');
-    setSelectedDrawingId(null);
-  }, []);
+      commitDrawingsChange((prev) => [
+        ...prev.filter((d) => d.symbol.toUpperCase() !== layout.symbol.toUpperCase()),
+        ...restoredDrawings,
+      ]);
+      setPriceLevels((prev) => [
+        ...prev.filter((l) => l.symbol.toUpperCase() !== layout.symbol.toUpperCase()),
+        ...restoredLevels,
+      ]);
+      setActiveSymbol(layout.symbol);
+      setIntervalState(layout.interval);
+      setChartStyle(layout.chartStyle);
+      setActiveIndicators([...layout.activeIndicators]);
+      if (layout.settings) {
+        const theme = layout.settings.theme ?? DEFAULT_CHART_SETTINGS.theme;
+        setChartSettings({
+          ...DEFAULT_CHART_SETTINGS,
+          ...layout.settings,
+          borderUpColor:
+            layout.settings.borderUpColor ??
+            layout.settings.upCandleColor ??
+            DEFAULT_CHART_SETTINGS.borderUpColor,
+          borderDownColor:
+            layout.settings.borderDownColor ??
+            layout.settings.downCandleColor ??
+            DEFAULT_CHART_SETTINGS.borderDownColor,
+          showBorders:
+            typeof layout.settings.showBorders === 'boolean'
+              ? layout.settings.showBorders
+              : DEFAULT_CHART_SETTINGS.showBorders,
+          legendTextColor:
+            layout.settings.legendTextColor ??
+            LAYOUT_THEME_PRESETS[theme]?.legendTextColor ??
+            DEFAULT_CHART_SETTINGS.legendTextColor,
+          legendUseCandleColors:
+            typeof layout.settings.legendUseCandleColors === 'boolean'
+              ? layout.settings.legendUseCandleColors
+              : DEFAULT_CHART_SETTINGS.legendUseCandleColors,
+        });
+      }
+      setActiveLayoutId(layout.id);
+      setActiveTool('cursor');
+      setSelectedDrawingId(null);
+    },
+    [commitDrawingsChange]
+  );
 
   const handleDeleteLayout = useCallback(
     (layoutId: string) => {
@@ -1032,12 +1317,12 @@ export default function App() {
 
   const handleDeleteDrawingById = useCallback(
     (drawingId: string) => {
-      setDrawings((prev) => prev.filter((d) => d.id !== drawingId));
+      commitDrawingsChange((prev) => prev.filter((d) => d.id !== drawingId));
       if (selectedDrawingId === drawingId) {
         setSelectedDrawingId(null);
       }
     },
-    [selectedDrawingId]
+    [selectedDrawingId, commitDrawingsChange]
   );
 
   const replayActiveBar =
@@ -1199,6 +1484,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setSearchMode('add-tab');
+                      setSearchInitialQuery('');
                       setSearchOpen(true);
                     }}
                     title="Add asset in new tab"
@@ -1217,9 +1503,10 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setSearchMode('switch');
+                    setSearchInitialQuery('');
                     setSearchOpen(true);
                   }}
-                  title="Search Symbol (Ctrl/Cmd+K)"
+                  title="Search Symbol (Ctrl/Cmd+K or just type any asset)"
                   className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-teal-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-teal-500"
                 >
                   <Search className="h-3 w-3" />
@@ -1233,6 +1520,7 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setSearchMode('switch');
+                    setSearchInitialQuery('');
                     setSearchOpen(true);
                   }}
                   className={`flex items-baseline gap-2 rounded px-1 py-0.5 text-left transition-colors ${
@@ -1840,6 +2128,8 @@ export default function App() {
                 activeDrawings.some((d) => d.id === selectedDrawingId)
               }
               drawingCount={activeDrawings.length}
+              canUndo={historyCounts.undo > 0}
+              canRedo={historyCounts.redo > 0}
               isLightTheme={isLightTheme}
               onSelectTool={(tool) => {
                 setActiveTool(tool);
@@ -1847,7 +2137,8 @@ export default function App() {
               }}
               onSelectColor={handleSelectColor}
               onDeleteSelected={handleDeleteSelectedDrawing}
-              onUndoLast={handleUndoLastDrawing}
+              onUndoLast={handleUndoDrawings}
+              onRedo={handleRedoDrawings}
               onClearAll={handleClearDrawings}
             />
             <div className="relative min-w-0 flex-1">
@@ -1889,15 +2180,21 @@ export default function App() {
                   onAddDrawing={handleAddDrawing}
                   onUpdateDrawing={handleUpdateDrawing}
                   onDeleteSelectedDrawing={handleDeleteSelectedDrawing}
-                  latestTick={isReplayActive ? null : latestTick}
-                  liveStreaming={isReplayActive ? false : liveStreaming}
+                  latestTick={isReplayActive || isHistoricalJump ? null : latestTick}
+                  liveStreaming={isReplayActive || isHistoricalJump ? false : liveStreaming}
                   marketOpen={isAssetMarketOpen}
                   loading={chartLoading}
                   onAddPriceLevel={handleAddPriceLevel}
                   onRemovePriceLevel={handleRemovePriceLevel}
                   onClearPriceLevels={handleClearPriceLevels}
+                  onDeleteDrawingById={handleDeleteDrawingById}
+                  onOpenSettings={() => setSettingsOpen(true)}
                   onRequestSilentRefresh={handleRequestSilentRefresh}
                   focusDrawingRequest={focusDrawingRequest}
+                  focusTimeRequest={focusTimeRequest}
+                  isHistoricalJump={isHistoricalJump}
+                  onOpenGoToDate={() => setGoToDateOpen(true)}
+                  onJumpToLatest={handleRestoreLiveFromJump}
                   isReplayMode={isReplayCutActive}
                   replaySelecting={replayPhase === 'selecting'}
                   replayCutoffIndex={isReplayCutActive ? replayCutoffIndex : null}
@@ -1936,6 +2233,57 @@ export default function App() {
                 onRemovePriceLevel={handleRemovePriceLevel}
                 onClearPriceLevels={handleClearPriceLevels}
               />
+
+              {/* Quick Keyboard Timeframe Switcher HUD */}
+              {intervalPrompt &&
+                (() => {
+                  const matchedInterval = parseIntervalQuery(intervalPrompt.query);
+                  return (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className={`fixed bottom-8 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-xl border px-4 py-2.5 shadow-2xl backdrop-blur-md ${
+                        isLightTheme
+                          ? 'border-slate-200 bg-white/95 text-slate-900'
+                          : 'border-[#2A2E39] bg-[#131722]/95 text-white'
+                      }`}
+                    >
+                      <div className="flex flex-col">
+                        <span
+                          className={`text-[10px] font-semibold uppercase tracking-wider ${
+                            isLightTheme ? 'text-slate-400' : 'text-slate-500'
+                          }`}
+                        >
+                          Change Timeframe
+                        </span>
+                        <div className="flex items-baseline gap-2">
+                          <span className="font-mono text-lg font-bold tracking-tight tabular-nums">
+                            {intervalPrompt.query}
+                          </span>
+                          <span
+                            className={`font-mono text-xs ${
+                              matchedInterval ? 'font-semibold text-teal-500' : 'text-slate-400'
+                            }`}
+                          >
+                            {matchedInterval ? `→ ${matchedInterval}` : '1, 5, 15, 60 (1h), 4h, 1d, 1w'}
+                          </span>
+                        </div>
+                      </div>
+                      {matchedInterval && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIntervalState(matchedInterval);
+                            setIntervalPrompt(null);
+                          }}
+                          className="rounded-md bg-teal-600 px-2.5 py-1 font-mono text-[11px] font-semibold text-white hover:bg-teal-500"
+                        >
+                          Enter ↵
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
             </div>
           </div>
         </div>
@@ -1953,7 +2301,11 @@ export default function App() {
               downColor={uiDownColor}
               onSelectSymbol={(sym) => setActiveSymbol(sym)}
               onRemoveFromWatchlist={handleRemoveFromWatchlist}
-              onOpenSearch={() => setSearchOpen(true)}
+              onOpenSearch={() => {
+                setSearchMode('switch');
+                setSearchInitialQuery('');
+                setSearchOpen(true);
+              }}
               onRemovePriceLevel={(id) =>
                 setPriceLevels((prev) => prev.filter((l) => l.id !== id))
               }
@@ -1981,6 +2333,8 @@ export default function App() {
                 onRemoveFromWatchlist={handleRemoveFromWatchlist}
                 onOpenSearch={() => {
                   setWatchlistOpen(false);
+                  setSearchMode('switch');
+                  setSearchInitialQuery('');
                   setSearchOpen(true);
                 }}
                 onRemovePriceLevel={(id) =>
@@ -1998,9 +2352,11 @@ export default function App() {
         isOpen={searchOpen}
         isLightTheme={isLightTheme}
         mode={searchMode}
+        initialQuery={searchInitialQuery}
         onClose={() => {
           setSearchOpen(false);
           setSearchMode('switch');
+          setSearchInitialQuery('');
         }}
         watchlistSymbols={watchlist}
         onSelectSymbol={(sym, displayLabel) => {
@@ -2011,6 +2367,18 @@ export default function App() {
           }
         }}
         onAddToWatchlist={handleAddToWatchlist}
+      />
+
+      {/* Go to Historical Date Dialog */}
+      <GoToDateModal
+        isOpen={goToDateOpen}
+        onClose={() => setGoToDateOpen(false)}
+        timezone={chartSettings.timezone}
+        interval={interval}
+        displaySymbol={chartData?.displaySymbol ?? activeSymbol}
+        isLightTheme={isLightTheme}
+        defaultTimeSec={focusTimeRequest?.time ?? null}
+        onSubmitDate={handleJumpToDate}
       />
 
       {/* Chart Settings Modal */}

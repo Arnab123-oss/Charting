@@ -19,7 +19,24 @@ import {
   Time,
   UTCTimestamp,
 } from 'lightweight-charts';
-import { AlertCircle, Check, Copy, Edit3, Info, Loader2, Palette, Trash2, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Calendar,
+  Check,
+  ChevronsRight,
+  Copy,
+  Edit3,
+  Info,
+  Loader2,
+  Maximize2,
+  Palette,
+  Pin,
+  RotateCcw,
+  Settings,
+  Trash2,
+  X,
+  ZoomIn,
+} from 'lucide-react';
 import {
   AssetClass,
   ChartDrawing,
@@ -97,8 +114,14 @@ interface TradingChartProps {
   onAddPriceLevel: (price: number) => void;
   onRemovePriceLevel?: (id: string) => void;
   onClearPriceLevels?: () => void;
+  onDeleteDrawingById?: (drawingId: string) => void;
+  onOpenSettings?: () => void;
   onRequestSilentRefresh?: () => void;
   focusDrawingRequest?: { id: string; nonce: number } | null;
+  focusTimeRequest?: { time: number; nonce: number } | null;
+  isHistoricalJump?: boolean;
+  onOpenGoToDate?: () => void;
+  onJumpToLatest?: () => void;
   isReplayMode?: boolean;
   replaySelecting?: boolean;
   replayCutoffIndex?: number | null;
@@ -315,8 +338,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   onAddPriceLevel,
   onRemovePriceLevel,
   onClearPriceLevels,
+  onDeleteDrawingById,
+  onOpenSettings,
   onRequestSilentRefresh,
   focusDrawingRequest,
+  focusTimeRequest,
+  isHistoricalJump = false,
+  onOpenGoToDate,
+  onJumpToLatest,
   isReplayMode = false,
   replaySelecting = false,
   replayCutoffIndex = null,
@@ -372,6 +401,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const isReplayModeRef = useRef(isReplayMode);
   const replayCutoffIndexRef = useRef<number | null>(replayCutoffIndex);
   const prevReplayCutoffRef = useRef<number | null>(replayCutoffIndex);
+  const isHistoricalJumpRef = useRef(isHistoricalJump);
+  const prevIsHistoricalJumpRef = useRef(isHistoricalJump);
+  const focusTimeRequestRef = useRef(focusTimeRequest);
+  const lastHandledFocusTimeNonceRef = useRef<number>(0);
 
   hasMoreHistoryRef.current = hasMoreHistory;
   loadingMoreHistoryRef.current = loadingMoreHistory;
@@ -383,6 +416,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   selectedDrawingIdRef.current = selectedDrawingId;
   isReplayModeRef.current = isReplayMode;
   replayCutoffIndexRef.current = replayCutoffIndex;
+  isHistoricalJumpRef.current = isHistoricalJump;
+  focusTimeRequestRef.current = focusTimeRequest;
 
   const [oldestLoadedTime, setOldestLoadedTime] = useState<number | null>(null);
   const [replayHoverIndex, setReplayHoverIndex] = useState<number | null>(null);
@@ -412,6 +447,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   } | null>(null);
   const [editPaletteOpen, setEditPaletteOpen] = useState(false);
   const editPaletteRef = useRef<HTMLDivElement>(null);
+  const chartWrapperRef = useRef<HTMLDivElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    cursorPrice: number | null;
+    hitDrawingId: string | null;
+  } | null>(null);
 
   const precision = useMemo(() => {
     const lastPrice = liveReadout?.close ?? candles[candles.length - 1]?.close ?? 100;
@@ -697,6 +740,32 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
 
+    if (isHistoricalJumpRef.current && focusTimeRequestRef.current && workingCandlesRef.current.length > 0) {
+      const targetSec = focusTimeRequestRef.current.time;
+      const list = workingCandlesRef.current;
+      let nearestIdx = 0;
+      let bestDiff = Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const diff = Math.abs(list[i].time - targetSec);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          nearestIdx = i;
+        }
+      }
+      const markerX = conv.timeToX(list[nearestIdx].time);
+      if (markerX !== null && markerX >= 0 && markerX <= conv.plotW) {
+        ctx.save();
+        ctx.strokeStyle = isLightTheme ? 'rgba(13, 148, 136, 0.7)' : 'rgba(45, 212, 191, 0.75)';
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(markerX, 0);
+        ctx.lineTo(markerX, conv.plotH);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
     ctx.restore();
   }, [
     drawings,
@@ -715,6 +784,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     replaySelecting,
     replayHoverIndex,
     candles,
+    isHistoricalJump,
+    focusTimeRequest,
   ]);
 
   const renderOverlayRef = useRef(renderOverlay);
@@ -760,6 +831,39 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     });
   }, [focusDrawingRequest, timeToLogical, syncPriceTagCoordinate]);
 
+  // Center chart viewport cleanly on requested historical timestamp
+  useEffect(() => {
+    if (!focusTimeRequest) return;
+    if (focusTimeRequest.nonce === lastHandledFocusTimeNonceRef.current) return;
+    const chart = chartRef.current;
+    const list = workingCandlesRef.current;
+    if (!chart || list.length === 0) return;
+
+    lastHandledFocusTimeNonceRef.current = focusTimeRequest.nonce;
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < list.length; i++) {
+      const diff = Math.abs(list[i].time - focusTimeRequest.time);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+
+    const span = activeIndicators.includes('orderflow') ? 24 : 160;
+    const half = Math.round(span / 2);
+    const nextRange: LogicalRange = {
+      from: Math.max(-4, bestIdx - half) as Logical,
+      to: Math.min(list.length + 6, bestIdx + half) as Logical,
+    };
+    savedRangeRef.current = nextRange;
+    chart.timeScale().setVisibleLogicalRange(nextRange);
+    requestAnimationFrame(() => {
+      syncPriceTagCoordinate();
+      renderOverlayRef.current();
+    });
+  }, [focusTimeRequest, candles, activeIndicators, syncPriceTagCoordinate]);
+
   // Clear drafts when tool or symbol changes
   useEffect(() => {
     setDraftPoints([]);
@@ -773,7 +877,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     activeEditDrawingRef.current = null;
     hoveredDrawingIdRef.current = null;
     setEditPaletteOpen(false);
-  }, [activeTool, symbol]);
+    setContextMenu(null);
+  }, [activeTool, symbol, interval, replaySelecting]);
 
   useEffect(() => {
     if (!selectedDrawingId) setEditPaletteOpen(false);
@@ -799,6 +904,26 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     };
   }, [editPaletteOpen]);
 
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [contextMenu]);
+
   const finishMultiPointDraft = useCallback(() => {
     if (
       (activeTool === 'elliott' || activeTool === 'polyline') &&
@@ -818,6 +943,26 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       onSelectTool('cursor');
     }
   }, [activeTool, draftPoints, symbol, drawingColor, onAddDrawing, onSelectTool]);
+
+  // Capture-phase Ctrl/Cmd+Z while actively placing multi-point Elliott/Polyline vertices
+  useEffect(() => {
+    if ((activeTool !== 'elliott' && activeTool !== 'polyline') || draftPoints.length === 0) {
+      return;
+    }
+    const onCaptureUndo = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setDraftPoints((prev) => prev.slice(0, -1));
+      }
+    };
+    window.addEventListener('keydown', onCaptureUndo, { capture: true });
+    return () => window.removeEventListener('keydown', onCaptureUndo, { capture: true });
+  }, [activeTool, draftPoints.length]);
 
   // Keyboard shortcuts: Esc to cancel, Enter to finish multi-point wave/path, Del to remove
   useEffect(() => {
@@ -906,16 +1051,25 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     const marketKey = `${symbol}:${interval}`;
     const cutoff = replayCutoffIndexRef.current;
+    const isJumpActive = isHistoricalJumpRef.current;
+    const jumpTransitioned = prevIsHistoricalJumpRef.current !== isJumpActive;
+    if (jumpTransitioned) {
+      savedRangeRef.current = null;
+    }
+    prevIsHistoricalJumpRef.current = isJumpActive;
+
     const rawSource =
       cutoff !== null && cutoff >= 0 && cutoff < candles.length
         ? candles.slice(0, cutoff + 1)
         : candles;
     const sourceCandles = sanitizeCandlesForInterval(rawSource, interval, assetClass);
     const prevWorking =
-      prevMarketKeyRef.current === marketKey ? workingCandlesRef.current : [];
+      prevMarketKeyRef.current === marketKey && !jumpTransitioned && !isJumpActive
+        ? workingCandlesRef.current
+        : [];
     const firstSourceTime = sourceCandles[0]?.time ?? Infinity;
     const earlierPreserved =
-      cutoff === null
+      cutoff === null && !jumpTransitioned && !isJumpActive
         ? prevWorking.filter((c) => c.time < firstSourceTime)
         : [];
     const cloned = [...earlierPreserved, ...sourceCandles].map((c) => ({ ...c }));
@@ -2310,6 +2464,55 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
   };
 
+  const handleViewportContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (replaySelecting || activeTool !== 'cursor') return;
+    e.preventDefault();
+
+    const el = containerRef.current;
+    const wrapper = chartWrapperRef.current;
+    const series = mainSeriesRef.current;
+    const conv = getCoordConverter();
+    if (!el || !wrapper) return;
+
+    const elRect = el.getBoundingClientRect();
+    const wrapRect = wrapper.getBoundingClientRect();
+    const canvasX = e.clientX - elRect.left;
+    const canvasY = e.clientY - elRect.top;
+
+    const rawPrice = series ? series.coordinateToPrice(canvasY) : null;
+    const cursorPrice =
+      rawPrice !== null && Number.isFinite(rawPrice) ? Number(rawPrice) : null;
+
+    let hitDrawingId: string | null = null;
+    if (conv && canvasX >= 0 && canvasY >= 0 && canvasX <= conv.plotW && canvasY <= conv.plotH) {
+      const ctx = overlayCanvasRef.current?.getContext('2d') ?? null;
+      const hit = hitTestDrawings(
+        canvasX,
+        canvasY,
+        drawingsRef.current,
+        selectedDrawingIdRef.current,
+        conv,
+        ctx
+      );
+      if (hit) {
+        hitDrawingId = hit.drawing.id;
+        if (hit.drawing.id !== selectedDrawingIdRef.current) {
+          onSelectDrawing(hit.drawing.id);
+        }
+      }
+    }
+
+    const menuW = 244;
+    const menuH = 290;
+    const relX = e.clientX - wrapRect.left;
+    const relY = e.clientY - wrapRect.top;
+    const x = Math.max(8, Math.min(relX, Math.max(8, wrapRect.width - menuW - 8)));
+    const y = Math.max(8, Math.min(relY, Math.max(8, wrapRect.height - menuH - 8)));
+
+    setEditPaletteOpen(false);
+    setContextMenu({ x, y, cursorPrice, hitDrawingId });
+  };
+
   // Interactive drawing surface events when a drawing tool is active
   const handleDrawPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button === 2) {
@@ -2582,12 +2785,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ? upCol
       : downCol
     : legendPrimaryColor;
-  const quickBtnClass = isLightTheme
-    ? 'rounded border border-slate-200 bg-white/90 px-2 py-1 text-[11px] font-medium text-slate-700 shadow-xs transition-colors hover:border-teal-500/60 hover:text-slate-900'
-    : 'rounded border border-[#2A2E39] bg-[#131722]/90 px-2 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white';
 
   return (
     <div
+      ref={chartWrapperRef}
       className="relative flex h-full w-full flex-col"
       style={{ backgroundColor: settings.chartBgColor }}
     >
@@ -2607,6 +2808,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           {isReplayMode ? (
             <span className="font-mono text-[10px] font-semibold tracking-wider text-amber-400">
               REPLAY
+            </span>
+          ) : isHistoricalJump ? (
+            <span className="font-mono text-[10px] font-semibold tracking-wider text-teal-400">
+              HISTORY
             </span>
           ) : !marketOpen ? (
             <span className="font-mono text-[10px] font-semibold tracking-wider text-amber-500">
@@ -3103,7 +3308,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
       {/* Pinned Price Levels Quick-Manage Strip (1-click delete directly from chart) */}
       {priceLevels.length > 0 && (
-        <div className="pointer-events-none absolute bottom-9 left-3 z-20 flex max-w-[calc(100%-340px)] flex-wrap items-center gap-1.5">
+        <div className="pointer-events-none absolute bottom-9 left-3 z-20 flex max-w-[calc(100%-220px)] flex-wrap items-center gap-1.5">
           {priceLevels.map((lvl) => (
             <div
               key={lvl.id}
@@ -3155,58 +3360,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         </div>
       )}
 
-      {/* Quick Chart Actions (Jump to Latest, Fit & Pin Level) */}
-      <div className="absolute right-24 bottom-9 z-20 flex items-center gap-1.5">
-        {isScrolledLeft && (
-          <button
-            type="button"
-            onClick={jumpToLatestWindow}
-            className={`rounded border px-2 py-1 text-[11px] font-medium transition-colors ${
-              isLightTheme
-                ? 'border-teal-500 bg-white/95 text-teal-700 hover:bg-teal-50'
-                : 'border-teal-500/50 bg-[#131722]/95 text-teal-300 hover:border-teal-400 hover:text-white'
-            }`}
-            title="Jump back to latest live candle"
-          >
-            Latest →
-          </button>
-        )}
-        {liveReadout && (
-          <button
-            type="button"
-            onClick={() => onAddPriceLevel(liveReadout.close)}
-            className={quickBtnClass}
-            title="Pin a horizontal reference line at current price"
-          >
-            + Pin Level
-          </button>
-        )}
-        {activeIndicators.includes('orderflow') && (
-          <button
-            type="button"
-            onClick={zoomToFootprintWindow}
-            className={`rounded border px-2 py-1 text-[11px] font-medium transition-colors ${
-              isLightTheme
-                ? 'border-amber-500/60 bg-white/95 text-amber-700 hover:bg-amber-50'
-                : 'border-amber-500/40 bg-[#131722]/90 text-amber-300 hover:border-amber-400 hover:text-white'
-            }`}
-            title="Zoom in to inspect Bid × Ask footprint numbers inside candles"
-          >
-            Footprint Zoom
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={() => chartRef.current?.timeScale().fitContent()}
-          className={quickBtnClass}
-          title="Fit all loaded historical candles"
-        >
-          Fit All
-        </button>
-        <span className={`pointer-events-none select-none pl-1 font-mono text-[11px] ${mutedText}`}>
-          {timeFmts.badgeText}
-        </span>
-      </div>
+      {/* Quiet Timezone Metadata Label */}
+      <span
+        className={`pointer-events-none absolute right-24 bottom-9 z-10 select-none font-mono text-[11px] ${mutedText}`}
+      >
+        {timeFmts.badgeText}
+      </span>
 
       {/* Interactive Chart & Drawing Viewport */}
       <div
@@ -3223,6 +3382,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           setChartCursor('');
         }}
         onDoubleClickCapture={handleViewportDoubleClickCapture}
+        onContextMenu={handleViewportContextMenu}
       >
         {/* Canvas Mount for Lightweight Charts */}
         <div ref={containerRef} className="h-full w-full" />
@@ -3374,11 +3534,53 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         </div>
       )}
 
+      {/* Historical Jump Banner + Return to Live button */}
+      {isHistoricalJump && !loading && !loadingMoreHistory && !isReplayMode && focusTimeRequest && (
+        <div
+          className={`absolute top-14 left-1/2 z-25 flex -translate-x-1/2 items-center gap-2.5 rounded-md border px-3 py-1 text-xs font-medium shadow-lg backdrop-blur-xs ${
+            isLightTheme
+              ? 'border-teal-500/40 bg-white/95 text-slate-800'
+              : 'border-teal-500/40 bg-[#131722]/95 text-slate-100'
+          }`}
+        >
+          <Calendar className="h-3.5 w-3.5 shrink-0 text-teal-500" />
+          <span className="whitespace-nowrap font-mono text-[11px]">
+            {interval === '1D' || interval === '1W'
+              ? timeFmts.crosshairDate.format(new Date(focusTimeRequest.time * 1000))
+              : `${timeFmts.crosshairDateTime.format(new Date(focusTimeRequest.time * 1000))} ${timeFmts.shortTag}`}
+          </span>
+          {onOpenGoToDate && (
+            <button
+              type="button"
+              onClick={onOpenGoToDate}
+              className={`whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                isLightTheme
+                  ? 'border-slate-200 text-slate-700 hover:bg-slate-100'
+                  : 'border-[#2A2E39] text-slate-300 hover:bg-[#1E222D] hover:text-white'
+              }`}
+            >
+              Change Date
+            </button>
+          )}
+          {onJumpToLatest && (
+            <button
+              type="button"
+              onClick={onJumpToLatest}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded bg-teal-600 px-2.5 py-0.5 text-[11px] font-semibold text-white transition-colors hover:bg-teal-500"
+            >
+              <ChevronsRight className="h-3 w-3" />
+              <span>Return to Live</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* No Data Available Notice When Scrolled to Earliest Free Bar */}
       {!loading &&
         !loadingMoreHistory &&
         !hasMoreHistory &&
         !isReplayMode &&
+        !isHistoricalJump &&
         candles.length > 0 &&
         isAtEarliestEdge && (
           <div
@@ -3429,6 +3631,298 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
             <span>No data available in free chart</span>
           </div>
+        </div>
+      )}
+
+      {/* Right-Click Chart Context Menu */}
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          role="menu"
+          aria-label="Chart Context Menu"
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          onContextMenu={(e) => e.preventDefault()}
+          className={`absolute z-40 w-60 rounded-lg border p-1.5 shadow-2xl backdrop-blur-sm ${
+            isLightTheme
+              ? 'border-slate-200 bg-white/98 text-slate-800'
+              : 'border-[#2A2E39] bg-[#131722]/98 text-slate-100'
+          }`}
+        >
+          {contextMenu.hitDrawingId &&
+            (() => {
+              const targetDrawing = drawings.find((d) => d.id === contextMenu.hitDrawingId);
+              if (!targetDrawing) return null;
+              const label = getDrawingTypeLabel(targetDrawing.type);
+              return (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onSelectDrawing(targetDrawing.id);
+                      const step = INTERVAL_SECONDS[interval];
+                      const priceList = workingCandlesRef.current;
+                      const lastPrice =
+                        priceList[priceList.length - 1]?.close ??
+                        targetDrawing.points[0]?.price ??
+                        1;
+                      const priceOffset =
+                        targetDrawing.type === 'hline' ? lastPrice * 0.002 : 0;
+                      const timeOffset = targetDrawing.type === 'hline' ? 0 : step * 4;
+                      onAddDrawing({
+                        ...cloneDrawing(targetDrawing),
+                        id: `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                        points: targetDrawing.points.map((p) => ({
+                          time: p.time + timeOffset,
+                          price: p.price + priceOffset,
+                        })),
+                      });
+                      setContextMenu(null);
+                    }}
+                    className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                      isLightTheme
+                        ? 'text-slate-700 hover:bg-slate-100'
+                        : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+                    }`}
+                  >
+                    <Copy className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                    <span className="truncate">Duplicate {label}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      if (onDeleteDrawingById) {
+                        onDeleteDrawingById(targetDrawing.id);
+                      } else {
+                        onSelectDrawing(targetDrawing.id);
+                        onDeleteSelectedDrawing();
+                      }
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-red-500 transition-colors hover:bg-red-500/12"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Delete {label}</span>
+                  </button>
+                  <div
+                    className={`my-1 h-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`}
+                  />
+                </>
+              );
+            })()}
+
+          {contextMenu.cursorPrice !== null && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onAddPriceLevel(contextMenu.cursorPrice as number);
+                setContextMenu(null);
+              }}
+              className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                isLightTheme
+                  ? 'text-slate-700 hover:bg-slate-100'
+                  : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+              }`}
+            >
+              <span className="flex min-w-0 items-center gap-2.5">
+                <Pin className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                <span className="truncate">Pin Level</span>
+              </span>
+              <span
+                className={`shrink-0 font-mono text-[11px] tabular-nums ${
+                  isLightTheme ? 'text-slate-500' : 'text-slate-400'
+                }`}
+              >
+                {formatMarketPrice(contextMenu.cursorPrice, assetClass, symbol)}
+              </span>
+            </button>
+          )}
+
+          {liveReadout &&
+            (contextMenu.cursorPrice === null ||
+              Math.abs(liveReadout.close - contextMenu.cursorPrice) > 1e-8) && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onAddPriceLevel(liveReadout.close);
+                  setContextMenu(null);
+                }}
+                className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                  isLightTheme
+                    ? 'text-slate-700 hover:bg-slate-100'
+                    : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <Pin className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                  <span className="truncate">Pin Live Price</span>
+                </span>
+                <span
+                  className={`shrink-0 font-mono text-[11px] tabular-nums ${
+                    isLightTheme ? 'text-slate-500' : 'text-slate-400'
+                  }`}
+                >
+                  {formatMarketPrice(liveReadout.close, assetClass, symbol)}
+                </span>
+              </button>
+            )}
+
+          {priceLevels.length > 0 && onClearPriceLevels && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClearPriceLevels();
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-red-500 transition-colors hover:bg-red-500/12"
+            >
+              <X className="h-3.5 w-3.5 shrink-0" />
+              <span>Clear Pinned Levels ({priceLevels.length})</span>
+            </button>
+          )}
+
+          <div className={`my-1 h-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`} />
+
+          {onOpenGoToDate && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onOpenGoToDate();
+              }}
+              className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                isLightTheme
+                  ? 'text-slate-700 hover:bg-slate-100'
+                  : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Calendar className="h-3.5 w-3.5 shrink-0 text-teal-500" />
+                <span>Go to Date...</span>
+              </span>
+              <span
+                className={`font-mono text-[10px] ${
+                  isLightTheme ? 'text-slate-400' : 'text-slate-500'
+                }`}
+              >
+                Alt+G
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              if (isHistoricalJump && onJumpToLatest) {
+                onJumpToLatest();
+              } else {
+                jumpToLatestWindow();
+              }
+              setContextMenu(null);
+            }}
+            className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+              isScrolledLeft || isHistoricalJump
+                ? isLightTheme
+                  ? 'text-teal-700 hover:bg-teal-50'
+                  : 'text-teal-300 hover:bg-teal-500/15'
+                : isLightTheme
+                ? 'text-slate-700 hover:bg-slate-100'
+                : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <ChevronsRight className="h-3.5 w-3.5 shrink-0" />
+              <span>{isHistoricalJump ? 'Return to Live' : 'Jump to Latest'}</span>
+            </span>
+            {(isScrolledLeft || isHistoricalJump) && (
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-wide text-teal-500">
+                Live
+              </span>
+            )}
+          </button>
+
+          {activeIndicators.includes('orderflow') && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                zoomToFootprintWindow();
+                setContextMenu(null);
+              }}
+              className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                isLightTheme
+                  ? 'text-amber-700 hover:bg-amber-50'
+                  : 'text-amber-300 hover:bg-amber-500/15'
+              }`}
+            >
+              <ZoomIn className="h-3.5 w-3.5 shrink-0" />
+              <span>Footprint Zoom</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              chartRef.current?.timeScale().fitContent();
+              setContextMenu(null);
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+              isLightTheme
+                ? 'text-slate-700 hover:bg-slate-100'
+                : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+            }`}
+          >
+            <Maximize2 className="h-3.5 w-3.5 shrink-0 opacity-80" />
+            <span>Fit All</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              chartRef.current?.priceScale('right').applyOptions({ autoScale: true });
+              setContextMenu(null);
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+              isLightTheme
+                ? 'text-slate-700 hover:bg-slate-100'
+                : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+            }`}
+          >
+            <RotateCcw className="h-3.5 w-3.5 shrink-0 opacity-80" />
+            <span>Reset Price Scale</span>
+          </button>
+
+          {onOpenSettings && (
+            <>
+              <div
+                className={`my-1 h-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`}
+              />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setContextMenu(null);
+                  onOpenSettings();
+                }}
+                className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                  isLightTheme
+                    ? 'text-slate-700 hover:bg-slate-100'
+                    : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+                }`}
+              >
+                <Settings className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                <span>Chart Settings...</span>
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

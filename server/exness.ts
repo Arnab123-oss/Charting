@@ -584,6 +584,114 @@ export async function getExnessHistoryBefore(
   };
 }
 
+function stepMonthForward(year: number, month: number): { year: number; month: number } {
+  if (month === 12) return { year: year + 1, month: 1 };
+  return { year, month: month + 1 };
+}
+
+export async function getExnessHistoryAroundDate(
+  exnessSymbol: string,
+  intervalKey: string,
+  targetSec: number
+): Promise<{ candles: OhlcvCandle[]; hasMore: boolean }> {
+  const now = new Date();
+  const curY = now.getUTCFullYear();
+  const curM = now.getUTCMonth() + 1;
+  const minYear = curY - 7;
+
+  const dt = new Date(targetSec * 1000);
+  let centerY = dt.getUTCFullYear();
+  let centerM = dt.getUTCMonth() + 1;
+
+  if (centerY < minYear) {
+    centerY = minYear;
+    centerM = 1;
+  }
+  if (centerY > curY || (centerY === curY && centerM > curM)) {
+    centerY = curY;
+    centerM = curM;
+  }
+
+  const backCount =
+    intervalKey === '1D' || intervalKey === '1W'
+      ? 4
+      : intervalKey === '4h' || intervalKey === '1h'
+      ? 2
+      : 1;
+  const forwardCount =
+    intervalKey === '1D' || intervalKey === '1W'
+      ? 2
+      : intervalKey === '4h' || intervalKey === '1h'
+      ? 1
+      : 1;
+
+  const targetMonths: Array<{ year: number; month: number }> = [];
+  let by = centerY;
+  let bm = centerM;
+  for (let i = 0; i < backCount; i++) {
+    const prev = stepMonthBack(by, bm);
+    by = prev.year;
+    bm = prev.month;
+    if (by >= minYear) {
+      targetMonths.unshift({ year: by, month: bm });
+    }
+  }
+  targetMonths.push({ year: centerY, month: centerM });
+  let fy = centerY;
+  let fm = centerM;
+  for (let i = 0; i < forwardCount; i++) {
+    const next = stepMonthForward(fy, fm);
+    fy = next.year;
+    fm = next.month;
+    if (fy < curY || (fy === curY && fm <= curM)) {
+      targetMonths.push({ year: fy, month: fm });
+    }
+  }
+
+  const batches = await Promise.all(
+    targetMonths.map((t) => getExnessMonth1m(exnessSymbol, t.year, t.month))
+  );
+  const dedup = new Map<number, OhlcvCandle>();
+  for (const batch of batches) {
+    for (const c of batch) {
+      dedup.set(c.time, c);
+    }
+  }
+
+  const combined1m = Array.from(dedup.values()).sort((a, b) => a.time - b.time);
+  const aggregated = aggregateExnessCandles(combined1m, intervalKey);
+
+  let result = aggregated;
+  if (aggregated.length > INITIAL_CHART_MAX_BARS) {
+    let closestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < aggregated.length; i++) {
+      const dist = Math.abs(aggregated[i].time - targetSec);
+      if (dist < bestDist) {
+        bestDist = dist;
+        closestIdx = i;
+      }
+    }
+    const half = Math.floor(INITIAL_CHART_MAX_BARS / 2);
+    const startIdx = Math.max(
+      0,
+      Math.min(closestIdx - half, aggregated.length - INITIAL_CHART_MAX_BARS)
+    );
+    result = aggregated.slice(startIdx, startIdx + INITIAL_CHART_MAX_BARS);
+  }
+
+  const earliestMonth = targetMonths[0] ?? { year: centerY, month: centerM };
+  const prevCheck = stepMonthBack(earliestMonth.year, earliestMonth.month);
+  if (prevCheck.year >= minYear) {
+    void getExnessMonth1m(exnessSymbol, prevCheck.year, prevCheck.month);
+  }
+
+  return {
+    candles: result,
+    hasMore: prevCheck.year >= minYear && result.length > 0,
+  };
+}
+
 export async function fetchSwissquoteSpot(
   pair: string
 ): Promise<{ price: number; bid: number; ask: number; marketTime?: number } | null> {

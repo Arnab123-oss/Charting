@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Plus, Search, X } from 'lucide-react';
 import { AssetClass, SearchResultItem } from '../types/market';
 
@@ -8,6 +8,7 @@ interface SymbolSearchModalProps {
   watchlistSymbols: string[];
   isLightTheme?: boolean;
   mode?: 'switch' | 'add-tab';
+  initialQuery?: string;
   onSelectSymbol: (symbol: string, displaySymbol?: string) => void;
   onAddToWatchlist: (symbol: string) => void;
 }
@@ -26,6 +27,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
   watchlistSymbols,
   isLightTheme = false,
   mode = 'switch',
+  initialQuery = '',
   onSelectSymbol,
   onAddToWatchlist,
 }) => {
@@ -33,25 +35,60 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
   const [assetFilter, setAssetFilter] = useState<'all' | AssetClass>('all');
   const [results, setResults] = useState<SearchResultItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const lastFetchedQueryRef = useRef<string | null>(null);
+
+  // Sync initialQuery whenever the modal opens (so keyboard auto-typing starts with the first letter)
+  useEffect(() => {
+    if (!isOpen) return;
+    const startQ = initialQuery ?? '';
+    setQuery(startQ);
+    if (startQ) {
+      setAssetFilter('all');
+    }
+    setSelectedIndex(0);
+    lastFetchedQueryRef.current = null;
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        const len = startQ.length;
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          // ignore if unsupported
+        }
+      }
+    });
+  }, [isOpen, initialQuery]);
 
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
+    const trimmed = query.trim();
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
-        const res = await fetch(`/api/market/search?q=${encodeURIComponent(query.trim())}`);
+        const res = await fetch(`/api/market/search?q=${encodeURIComponent(trimmed)}`);
         if (!res.ok) throw new Error('Search failed');
         const data = (await res.json()) as { results?: SearchResultItem[] };
         if (!cancelled) {
           setResults(data.results ?? []);
+          setSelectedIndex(0);
+          lastFetchedQueryRef.current = trimmed;
         }
       } catch {
-        if (!cancelled) setResults([]);
+        if (!cancelled) {
+          setResults([]);
+          lastFetchedQueryRef.current = null;
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
-    }, 180);
+    }, 80);
 
     return () => {
       cancelled = true;
@@ -61,11 +98,82 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
 
   if (!isOpen) return null;
 
-  const filtered = results.filter((item) => {
-    if (assetFilter === 'all') return true;
-    if (assetFilter === 'stock') return item.assetClass === 'stock' || item.assetClass === 'index';
-    return item.assetClass === assetFilter;
-  });
+  const filterList = (items: SearchResultItem[]) =>
+    items.filter((item) => {
+      if (assetFilter === 'all') return true;
+      if (assetFilter === 'stock') return item.assetClass === 'stock' || item.assetClass === 'index';
+      return item.assetClass === assetFilter;
+    });
+
+  const filtered = filterList(results);
+  const safeSelectedIdx =
+    filtered.length > 0 ? Math.max(0, Math.min(selectedIndex, filtered.length - 1)) : 0;
+
+  const commitPick = (item: SearchResultItem) => {
+    onSelectSymbol(item.symbol, item.displaySymbol);
+    onClose();
+  };
+
+  const handleInputKeyDown = async (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (filtered.length > 0) {
+        setSelectedIndex((prev) => {
+          const next = (prev + 1) % filtered.length;
+          const row = listRef.current?.children[next] as HTMLElement | undefined;
+          row?.scrollIntoView({ block: 'nearest' });
+          return next;
+        });
+      }
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (filtered.length > 0) {
+        setSelectedIndex((prev) => {
+          const next = (prev - 1 + filtered.length) % filtered.length;
+          const row = listRef.current?.children[next] as HTMLElement | undefined;
+          row?.scrollIntoView({ block: 'nearest' });
+          return next;
+        });
+      }
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const trimmed = query.trim();
+      if (!loading && lastFetchedQueryRef.current === trimmed && filtered.length > 0) {
+        const pick = filtered[safeSelectedIdx];
+        if (pick) commitPick(pick);
+        return;
+      }
+      // Instant lookup if user pressed Enter immediately after typing (e.g. BTCusd + Enter)
+      setLoading(true);
+      try {
+        const res = await fetch(`/api/market/search?q=${encodeURIComponent(trimmed)}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as { results?: SearchResultItem[] };
+        const incoming = data.results ?? [];
+        const incomingFiltered = filterList(incoming);
+        const pick = incomingFiltered[0] ?? incoming[0];
+        if (pick) {
+          commitPick(pick);
+        } else {
+          setResults(incoming);
+          lastFetchedQueryRef.current = trimmed;
+        }
+      } catch {
+        // ignore transient search failure
+      } finally {
+        setLoading(false);
+      }
+    }
+  };
 
   return (
     <div
@@ -91,11 +199,16 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
         >
           <Search className="h-4 w-4 shrink-0 text-slate-400" />
           <input
+            ref={inputRef}
             id="symbol-search-title"
             type="text"
             autoFocus
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelectedIndex(0);
+            }}
+            onKeyDown={handleInputKeyDown}
             placeholder={
               mode === 'add-tab'
                 ? 'Search asset to open in a new tab: XAUUSD, ETH, NVDA, USDJPY...'
@@ -105,6 +218,13 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
               isLightTheme ? 'text-slate-900' : 'text-slate-100'
             }`}
           />
+          <span
+            className={`hidden font-mono text-[10px] sm:inline ${
+              isLightTheme ? 'text-slate-400' : 'text-slate-500'
+            }`}
+          >
+            ↑↓ · Enter
+          </span>
           <button
             type="button"
             onClick={onClose}
@@ -129,7 +249,10 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setAssetFilter(tab.id)}
+                onClick={() => {
+                  setAssetFilter(tab.id);
+                  setSelectedIndex(0);
+                }}
                 className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                   assetFilter === tab.id
                     ? 'bg-teal-600 text-white'
@@ -145,6 +268,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
         </div>
 
         <div
+          ref={listRef}
           className={`max-h-96 divide-y overflow-y-auto ${
             isLightTheme ? 'divide-slate-100' : 'divide-[#1E222D]'
           }`}
@@ -158,23 +282,28 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
               No matching symbols found. Try tickers like GC=F, EURUSD=X, BTC-USD, or NVDA.
             </div>
           ) : (
-            filtered.map((item) => {
+            filtered.map((item, idx) => {
               const inWatchlist = watchlistSymbols.some(
                 (s) => s.toUpperCase() === item.symbol.toUpperCase()
               );
+              const isHighlighted = idx === safeSelectedIdx;
               return (
                 <div
                   key={item.symbol}
-                  className={`flex items-center justify-between gap-3 px-4 py-2.5 ${
-                    isLightTheme ? 'hover:bg-slate-50' : 'hover:bg-[#1E222D]'
+                  onMouseEnter={() => setSelectedIndex(idx)}
+                  className={`flex items-center justify-between gap-3 px-4 py-2.5 transition-colors ${
+                    isHighlighted
+                      ? isLightTheme
+                        ? 'bg-teal-50/90'
+                        : 'bg-[#1E222D]'
+                      : isLightTheme
+                      ? 'hover:bg-slate-50'
+                      : 'hover:bg-[#1E222D]/60'
                   }`}
                 >
                   <button
                     type="button"
-                    onClick={() => {
-                      onSelectSymbol(item.symbol, item.displaySymbol);
-                      onClose();
-                    }}
+                    onClick={() => commitPick(item)}
                     className="flex min-w-0 flex-1 items-center justify-between gap-4 text-left"
                   >
                     <div className="min-w-0">

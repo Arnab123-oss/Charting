@@ -6,6 +6,7 @@ import {
   aggregateExnessCandles,
   fetchSwissquoteSpot,
   getCachedExnessQuoteSummary,
+  getExnessHistoryAroundDate,
   getExnessHistoryBefore,
   getExnessInitial1m,
   warmExnessCacheInBackground,
@@ -1234,15 +1235,20 @@ async function fetchYahooChart(
   yahooSymbol: string,
   intervalKey: string,
   rangeOverride?: string,
-  assetClass?: AliasEntry['assetClass']
+  assetClass?: AliasEntry['assetClass'],
+  period1Override?: number,
+  period2Override?: number
 ) {
   const cfg = INTERVAL_CONFIG[intervalKey] ?? INTERVAL_CONFIG['15m'];
   const nowSec = Math.floor(Date.now() / 1000);
-  const queryWindow = rangeOverride
-    ? `range=${encodeURIComponent(rangeOverride)}`
-    : cfg.lookbackYears
-    ? `period1=${nowSec - cfg.lookbackYears * 365 * 86400}&period2=${nowSec}`
-    : `range=${encodeURIComponent(cfg.yahooRange ?? '60d')}`;
+  const queryWindow =
+    typeof period1Override === 'number' && typeof period2Override === 'number'
+      ? `period1=${Math.floor(period1Override)}&period2=${Math.floor(period2Override)}`
+      : rangeOverride
+      ? `range=${encodeURIComponent(rangeOverride)}`
+      : cfg.lookbackYears
+      ? `period1=${nowSec - cfg.lookbackYears * 365 * 86400}&period2=${nowSec}`
+      : `range=${encodeURIComponent(cfg.yahooRange ?? '60d')}`;
 
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
     yahooSymbol
@@ -1724,6 +1730,117 @@ async function startServer() {
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to fetch earlier history';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.get('/api/market/jump-to-date', async (req, res) => {
+    try {
+      const rawSymbol = String(req.query.symbol ?? 'BTC-USD');
+      const interval = String(req.query.interval ?? '15m');
+      const rawTarget = Number(req.query.target);
+      if (!Number.isFinite(rawTarget) || rawTarget <= 0) {
+        res.status(400).json({ error: 'Valid "target" unix timestamp is required' });
+        return;
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const target = Math.min(nowSec, Math.floor(rawTarget));
+      const resolved = resolveSymbol(rawSymbol);
+
+      if (resolved.exnessSymbol) {
+        warmExnessYearInBackground(resolved.exnessSymbol);
+        const result = await getExnessHistoryAroundDate(
+          resolved.exnessSymbol,
+          interval,
+          target
+        );
+        res.json({
+          symbol: resolved.yahooSymbol,
+          interval,
+          targetTime: target,
+          candles: result.candles,
+          hasMore: result.hasMore,
+          source: 'Exness Tick Archive',
+        });
+        return;
+      }
+
+      if (resolved.coinbasePair && interval !== '1D' && interval !== '1W') {
+        const step = INTERVAL_SECONDS[interval] ?? 900;
+        const endSec = Math.min(nowSec, target + step * 350);
+        const result = await fetchCoinbaseHistoryBefore(resolved.coinbasePair, interval, endSec);
+        res.json({
+          symbol: resolved.yahooSymbol,
+          interval,
+          targetTime: target,
+          candles: result.candles,
+          hasMore: result.hasMore,
+          source: 'Coinbase Exchange',
+        });
+        return;
+      }
+
+      const halfSpanByInterval: Record<string, number> = {
+        '1m': 3 * 86400,
+        '5m': 12 * 86400,
+        '15m': 14 * 86400,
+        '1h': 90 * 86400,
+        '4h': 120 * 86400,
+        '1D': 365 * 86400,
+        '1W': 3 * 365 * 86400,
+      };
+      const halfSpan = halfSpanByInterval[interval] ?? 30 * 86400;
+      const p1 = Math.max(0, target - halfSpan);
+      const p2 = Math.min(nowSec, target + halfSpan);
+
+      if (interval === '1m') {
+        const minAllowed = nowSec - 29 * 86400;
+        if (p2 <= minAllowed) {
+          res.json({
+            symbol: resolved.yahooSymbol,
+            interval,
+            targetTime: target,
+            candles: [],
+            hasMore: false,
+            source: 'Yahoo Finance',
+          });
+          return;
+        }
+        const raw = await fetchYahoo1mWindow(
+          resolved.yahooSymbol,
+          Math.max(minAllowed, p1),
+          p2
+        );
+        res.json({
+          symbol: resolved.yahooSymbol,
+          interval,
+          targetTime: target,
+          candles: raw,
+          hasMore: p1 > minAllowed && raw.length > 0,
+          source: 'Yahoo Finance',
+        });
+        return;
+      }
+
+      const { candles } = await fetchYahooChart(
+        resolved.yahooSymbol,
+        interval,
+        undefined,
+        resolved.assetClass,
+        p1,
+        p2
+      );
+      res.json({
+        symbol: resolved.yahooSymbol,
+        interval,
+        targetTime: target,
+        candles,
+        hasMore: false,
+        source: 'Yahoo Finance',
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to jump to requested date';
       res.status(502).json({ error: message });
     }
   });
