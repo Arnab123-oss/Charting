@@ -55,6 +55,7 @@ import {
   LAYOUT_THEME_PRESETS,
   loadSavedChartSettings,
 } from './utils/chartSettings';
+import { formatMarketPrice } from './utils/indicators';
 import { inferAssetClass, isMarketClosedBySchedule } from './utils/marketHours';
 
 const DEFAULT_WATCHLIST = [
@@ -293,6 +294,10 @@ export default function App() {
   const intervalMenuRef = useRef<HTMLDivElement>(null);
   const chartStyleMenuRef = useRef<HTMLDivElement>(null);
   const indicatorsMenuRef = useRef<HTMLDivElement>(null);
+  const mobileIntervalBtnRef = useRef<HTMLButtonElement>(null);
+  const mobileChartStyleBtnRef = useRef<HTMLButtonElement>(null);
+  const mobileIndicatorsBtnRef = useRef<HTMLButtonElement>(null);
+  const mobileBottomPopoverRef = useRef<HTMLDivElement>(null);
   const chartCacheRef = useRef<
     Map<string, { data: MarketChartPayload; cachedAt: number }>
   >(new Map());
@@ -458,26 +463,30 @@ export default function App() {
 
   useEffect(() => {
     if (!intervalMenuOpen && !chartStyleMenuOpen && !indicatorsMenuOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
+      const inMobilePopover = Boolean(mobileBottomPopoverRef.current?.contains(target));
       if (
         intervalMenuOpen &&
-        intervalMenuRef.current &&
-        !intervalMenuRef.current.contains(target)
+        !intervalMenuRef.current?.contains(target) &&
+        !mobileIntervalBtnRef.current?.contains(target) &&
+        !inMobilePopover
       ) {
         setIntervalMenuOpen(false);
       }
       if (
         chartStyleMenuOpen &&
-        chartStyleMenuRef.current &&
-        !chartStyleMenuRef.current.contains(target)
+        !chartStyleMenuRef.current?.contains(target) &&
+        !mobileChartStyleBtnRef.current?.contains(target) &&
+        !inMobilePopover
       ) {
         setChartStyleMenuOpen(false);
       }
       if (
         indicatorsMenuOpen &&
-        indicatorsMenuRef.current &&
-        !indicatorsMenuRef.current.contains(target)
+        !indicatorsMenuRef.current?.contains(target) &&
+        !mobileIndicatorsBtnRef.current?.contains(target) &&
+        !inMobilePopover
       ) {
         setIndicatorsMenuOpen(false);
       }
@@ -489,10 +498,10 @@ export default function App() {
         setIndicatorsMenuOpen(false);
       }
     };
-    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [intervalMenuOpen, chartStyleMenuOpen, indicatorsMenuOpen]);
@@ -1455,6 +1464,45 @@ export default function App() {
     ? 'border-teal-600/40 bg-teal-50 text-teal-700'
     : 'border-teal-500/50 bg-teal-500/15 text-teal-300';
 
+  const ghostBtn = isLightTheme
+    ? 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+    : 'text-slate-300 hover:bg-[#1E222D] hover:text-white';
+  const ghostActive = isLightTheme
+    ? 'bg-teal-50 text-teal-700'
+    : 'bg-teal-500/15 text-teal-300';
+  const dividerCls = `h-4 w-px shrink-0 ${
+    isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'
+  }`;
+  const activeStyleObj =
+    CHART_STYLES.find((s) => s.id === chartStyle) ?? CHART_STYLES[0];
+  const ActiveStyleIcon = activeStyleObj.icon;
+
+  const activeQuote = quotes.find(
+    (q) =>
+      q.symbol.toUpperCase() === activeSymbol.toUpperCase() ||
+      q.querySymbol.toUpperCase() === activeSymbol.toUpperCase()
+  );
+  const lastLoadedCandle = chartData?.candles[chartData.candles.length - 1];
+  const liveTickMatchesActive = Boolean(
+    latestTick &&
+      chartData &&
+      latestTick.symbol.toUpperCase() === chartData.symbol.toUpperCase() &&
+      typeof latestTick.price === 'number'
+  );
+  const mobilePriceValue = liveTickMatchesActive
+    ? latestTick!.price!
+    : chartData?.price ?? lastLoadedCandle?.close ?? activeQuote?.price ?? null;
+  const mobilePrevBase =
+    chartData?.previousClose && chartData.previousClose > 0
+      ? chartData.previousClose
+      : lastLoadedCandle?.open ?? null;
+  const mobileChangePercent =
+    mobilePriceValue !== null && mobilePrevBase && mobilePrevBase > 0
+      ? ((mobilePriceValue - mobilePrevBase) / mobilePrevBase) * 100
+      : chartData?.changePercent ?? activeQuote?.changePercent ?? null;
+  const mobilePriceAssetClass =
+    chartData?.assetClass ?? activeQuote?.assetClass ?? inferAssetClass(activeSymbol);
+
   return (
     <div
       className={`flex h-screen flex-col overflow-hidden ${shellBg} ${
@@ -1465,144 +1513,131 @@ export default function App() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left / Center Chart Area */}
         <div className="flex min-w-0 flex-1 flex-col">
-          {/* Single-Row Workspace Toolbar */}
-          {(() => {
-            const ghostBtn = isLightTheme
-              ? 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-              : 'text-slate-300 hover:bg-[#1E222D] hover:text-white';
-            const ghostActive = isLightTheme
-              ? 'bg-teal-50 text-teal-700'
-              : 'bg-teal-500/15 text-teal-300';
-            const dividerCls = `h-4 w-px shrink-0 ${
-              isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'
-            }`;
-            const activeStyleObj =
-              CHART_STYLES.find((s) => s.id === chartStyle) ?? CHART_STYLES[0];
-            const ActiveStyleIcon = activeStyleObj.icon;
+          {/* Single-Row Workspace Toolbar (Desktop full bar; Mobile/Tablet tabs + live price only) */}
+          <header
+            className={`relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 border-b px-2.5 lg:px-3 ${chromeBg}`}
+          >
+            {/* Left Group: Brand + Tabs + Desktop Controls */}
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <div className="hidden shrink-0 items-center gap-1.5 pr-1 lg:flex" title="Ledgerline">
+                <svg
+                  viewBox="0 0 24 24"
+                  className={`h-4 w-4 ${isLightTheme ? 'text-teal-600' : 'text-teal-400'}`}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  aria-hidden="true"
+                >
+                  <path d="M5 17V9M10 17V5M15 17v-6M20 17V7" strokeLinecap="round" />
+                </svg>
+                <span
+                  className={`hidden font-display text-xs font-bold tracking-tight md:inline ${
+                    isLightTheme ? 'text-slate-900' : 'text-white'
+                  }`}
+                >
+                  Ledgerline
+                </span>
+              </div>
 
-            return (
-              <header
-                className={`relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 border-b px-3 ${chromeBg}`}
-              >
-                {/* Left Group: Brand + Symbol Search + Tabs + Controls */}
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <div className="flex shrink-0 items-center gap-1.5 pr-1" title="Ledgerline">
-                    <svg
-                      viewBox="0 0 24 24"
-                      className={`h-4 w-4 ${isLightTheme ? 'text-teal-600' : 'text-teal-400'}`}
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.2"
-                      aria-hidden="true"
-                    >
-                      <path d="M5 17V9M10 17V5M15 17v-6M20 17V7" strokeLinecap="round" />
-                    </svg>
-                    <span
-                      className={`hidden font-display text-xs font-bold tracking-tight md:inline ${
-                        isLightTheme ? 'text-slate-900' : 'text-white'
-                      }`}
-                    >
-                      Ledgerline
-                    </span>
-                  </div>
+              {/* Unified Asset Tabs + Add Tab (+) */}
+              <div className="flex min-w-0 flex-1 items-center gap-1 lg:flex-initial">
+                <nav
+                  aria-label="Asset Tabs"
+                  className="toolbar-scroll flex min-w-0 max-w-full items-center gap-1 overflow-x-auto lg:max-w-[320px] xl:max-w-[420px]"
+                >
+                  {assetTabs.map((item) => {
+                    const isActive = activeSymbol.toUpperCase() === item.symbol.toUpperCase();
+                    const tabLabel =
+                      isActive &&
+                      chartData &&
+                      chartData.symbol.toUpperCase() === item.symbol.toUpperCase()
+                        ? chartData.displaySymbol ?? item.label
+                        : item.label;
+                    return (
+                      <div
+                        key={item.symbol}
+                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md pl-2 pr-1 text-xs transition-colors ${
+                          isActive
+                            ? isLightTheme
+                              ? 'bg-slate-100 font-bold text-slate-900 hover:bg-slate-200/80'
+                              : 'bg-[#1E222D] font-bold text-white hover:bg-[#2A2E39]'
+                            : isLightTheme
+                            ? 'font-semibold text-slate-600 hover:bg-slate-100/80 hover:text-slate-900'
+                            : 'font-semibold text-slate-400 hover:bg-[#1E222D]/75 hover:text-white'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isActive) {
+                              setSearchMode('switch');
+                              setSearchInitialQuery('');
+                              setSearchOpen(true);
+                            } else {
+                              setActiveSymbol(item.symbol);
+                            }
+                          }}
+                          title={
+                            isActive
+                              ? 'Search or change symbol (Ctrl/Cmd+K or type any asset)'
+                              : `Switch to ${tabLabel}`
+                          }
+                          className="inline-flex h-full items-center whitespace-nowrap"
+                        >
+                          <span>{tabLabel}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCloseAssetTab(item.symbol);
+                          }}
+                          title={
+                            assetTabs.length > 1
+                              ? `Close ${tabLabel} tab`
+                              : `Change ${tabLabel} symbol`
+                          }
+                          aria-label={
+                            assetTabs.length > 1
+                              ? `Close ${tabLabel} tab`
+                              : `Change ${tabLabel} symbol`
+                          }
+                          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded transition-colors ${
+                            isActive
+                              ? isLightTheme
+                                ? 'text-slate-500 hover:bg-slate-300/70 hover:text-slate-900'
+                                : 'text-slate-400 hover:bg-[#363C4E] hover:text-white'
+                              : isLightTheme
+                              ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-900'
+                              : 'text-slate-500 hover:bg-[#2A2E39] hover:text-white'
+                          }`}
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </nav>
 
-                  {/* Unified Asset Tabs + Add Tab (+) */}
-                  <div className="flex min-w-0 items-center gap-1">
-                    <nav
-                      aria-label="Asset Tabs"
-                      className="toolbar-scroll flex min-w-0 max-w-[210px] items-center gap-1 overflow-x-auto sm:max-w-[320px] xl:max-w-[420px]"
-                    >
-                      {assetTabs.map((item) => {
-                        const isActive = activeSymbol.toUpperCase() === item.symbol.toUpperCase();
-                        const tabLabel =
-                          isActive &&
-                          chartData &&
-                          chartData.symbol.toUpperCase() === item.symbol.toUpperCase()
-                            ? chartData.displaySymbol ?? item.label
-                            : item.label;
-                        return (
-                          <div
-                            key={item.symbol}
-                            className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md pl-2 pr-1 text-xs transition-colors ${
-                              isActive
-                                ? isLightTheme
-                                  ? 'bg-slate-100 font-bold text-slate-900 hover:bg-slate-200/80'
-                                  : 'bg-[#1E222D] font-bold text-white hover:bg-[#2A2E39]'
-                                : isLightTheme
-                                ? 'font-semibold text-slate-600 hover:bg-slate-100/80 hover:text-slate-900'
-                                : 'font-semibold text-slate-400 hover:bg-[#1E222D]/75 hover:text-white'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isActive) {
-                                  setSearchMode('switch');
-                                  setSearchInitialQuery('');
-                                  setSearchOpen(true);
-                                } else {
-                                  setActiveSymbol(item.symbol);
-                                }
-                              }}
-                              title={
-                                isActive
-                                  ? 'Search or change symbol (Ctrl/Cmd+K or type any asset)'
-                                  : `Switch to ${tabLabel}`
-                              }
-                              className="inline-flex h-full items-center whitespace-nowrap"
-                            >
-                              <span>{tabLabel}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleCloseAssetTab(item.symbol);
-                              }}
-                              title={
-                                assetTabs.length > 1
-                                  ? `Close ${tabLabel} tab`
-                                  : `Change ${tabLabel} symbol`
-                              }
-                              aria-label={
-                                assetTabs.length > 1
-                                  ? `Close ${tabLabel} tab`
-                                  : `Change ${tabLabel} symbol`
-                              }
-                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded transition-colors ${
-                                isActive
-                                  ? isLightTheme
-                                    ? 'text-slate-500 hover:bg-slate-300/70 hover:text-slate-900'
-                                    : 'text-slate-400 hover:bg-[#363C4E] hover:text-white'
-                                  : isLightTheme
-                                  ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-900'
-                                  : 'text-slate-500 hover:bg-[#2A2E39] hover:text-white'
-                              }`}
-                            >
-                              <X className="h-3 w-3" />
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </nav>
+                {/* Add Tab (+) */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchMode('add-tab');
+                    setSearchInitialQuery('');
+                    setSearchOpen(true);
+                  }}
+                  title="Open asset in new tab"
+                  aria-label="Open asset in new tab"
+                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${ghostBtn}`}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
 
-                    {/* Add Tab (+) */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSearchMode('add-tab');
-                        setSearchInitialQuery('');
-                        setSearchOpen(true);
-                      }}
-                      title="Open asset in new tab"
-                      aria-label="Open asset in new tab"
-                      className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${ghostBtn}`}
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  <div className={dividerCls} />
+              {/* Desktop-only Toolbar Controls */}
+              <div className="hidden items-center gap-1.5 lg:flex">
+                <div className={dividerCls} />
 
                   {/* Timeframe Dropdown */}
                   <div ref={intervalMenuRef} className="relative shrink-0">
@@ -1881,9 +1916,35 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                </div>
 
-                {/* Right Group: Live Status + Save Layout + Icon-only Fullscreen + Watchlist */}
-                <div className="flex shrink-0 items-center gap-1.5">
+                {/* Mobile/Tablet Right Group: Live Price + Change % */}
+                {mobilePriceValue !== null && (
+                  <div className="flex shrink-0 items-baseline gap-1.5 pl-1 font-mono tabular-nums lg:hidden">
+                    <span
+                      className="text-xs font-bold"
+                      style={{ color: isLightTheme ? '#0F172A' : '#F8FAFC' }}
+                    >
+                      {formatMarketPrice(
+                        mobilePriceValue,
+                        mobilePriceAssetClass,
+                        chartData?.symbol ?? activeSymbol
+                      )}
+                    </span>
+                    {mobileChangePercent !== null && (
+                      <span
+                        className="text-[11px] font-semibold"
+                        style={{ color: mobileChangePercent >= 0 ? uiUpColor : uiDownColor }}
+                      >
+                        {mobileChangePercent >= 0 ? '+' : ''}
+                        {mobileChangePercent.toFixed(2)}%
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Desktop Right Group: Live Status + Save Layout + Icon-only Fullscreen + Watchlist */}
+                <div className="hidden shrink-0 items-center gap-1.5 lg:flex">
                   {!isAssetMarketOpen ? (
                     <div
                       className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] font-medium ${
@@ -2008,8 +2069,6 @@ export default function App() {
                   </button>
                 </div>
               </header>
-            );
-          })()}
 
           {/* Bar Replay Control Strip */}
           {isReplayActive && (
@@ -2383,6 +2442,391 @@ export default function App() {
                 })()}
             </div>
           </div>
+
+          {/* Mobile & Tablet Bottom Control Bar (<1024px only; desktop unchanged) */}
+          <nav
+            aria-label="Mobile Chart Controls"
+            className={`relative z-30 flex h-11 shrink-0 items-center border-t px-1.5 lg:hidden ${chromeBg}`}
+          >
+            {/* Upward Popovers (rendered outside scroll container so never clipped) */}
+            {(intervalMenuOpen || chartStyleMenuOpen || indicatorsMenuOpen) && (
+              <div
+                ref={mobileBottomPopoverRef}
+                className="pointer-events-none absolute right-2 bottom-full left-2 z-50 mb-1.5 flex items-end justify-start"
+              >
+                {intervalMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Chart Timeframe"
+                    className={`pointer-events-auto w-44 rounded-lg border p-1 shadow-2xl backdrop-blur-sm ${
+                      isLightTheme
+                        ? 'border-slate-200 bg-white text-slate-800'
+                        : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+                    }`}
+                  >
+                    {INTERVALS.map((tf) => {
+                      const selected = interval === tf.id;
+                      return (
+                        <button
+                          key={tf.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            setIntervalState(tf.id);
+                            setIntervalMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                            selected
+                              ? isLightTheme
+                                ? 'bg-teal-50 text-teal-700'
+                                : 'bg-teal-500/15 text-teal-300'
+                              : isLightTheme
+                              ? 'text-slate-700 hover:bg-slate-100'
+                              : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <span className="w-7 font-mono text-[11px] font-semibold">{tf.id}</span>
+                            <span className="text-[11px] opacity-80">{tf.label}</span>
+                          </span>
+                          {selected && <Check className="h-3.5 w-3.5 text-teal-500" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {chartStyleMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Chart Type"
+                    className={`pointer-events-auto ml-10 w-44 rounded-lg border p-1 shadow-2xl backdrop-blur-sm ${
+                      isLightTheme
+                        ? 'border-slate-200 bg-white text-slate-800'
+                        : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+                    }`}
+                  >
+                    {CHART_STYLES.map((style) => {
+                      const Icon = style.icon;
+                      const selected = chartStyle === style.id;
+                      return (
+                        <button
+                          key={style.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            setChartStyle(style.id);
+                            setChartStyleMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                            selected
+                              ? isLightTheme
+                                ? 'bg-teal-50 text-teal-700'
+                                : 'bg-teal-500/15 text-teal-300'
+                              : isLightTheme
+                              ? 'text-slate-700 hover:bg-slate-100'
+                              : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <Icon className="h-3.5 w-3.5" />
+                            <span>{style.label}</span>
+                          </span>
+                          {selected && <Check className="h-3.5 w-3.5 text-teal-500" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {indicatorsMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Chart Indicators"
+                    className={`pointer-events-auto ml-16 w-56 rounded-lg border p-1.5 shadow-2xl backdrop-blur-sm ${
+                      isLightTheme
+                        ? 'border-slate-200 bg-white text-slate-800'
+                        : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+                    }`}
+                  >
+                    <div
+                      className={`mb-1 flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider ${
+                        isLightTheme ? 'text-slate-400' : 'text-slate-500'
+                      }`}
+                    >
+                      <span>Indicators</span>
+                      {activeIndicators.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveIndicators([])}
+                          className="text-[10px] font-medium normal-case text-teal-500 hover:text-teal-400"
+                        >
+                          Clear all
+                        </button>
+                      )}
+                    </div>
+                    {INDICATORS.map((ind) => {
+                      const active = activeIndicators.includes(ind.id);
+                      return (
+                        <button
+                          key={ind.id}
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={active}
+                          onClick={() => toggleIndicator(ind.id)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                            active
+                              ? isLightTheme
+                                ? 'bg-teal-50 text-teal-700'
+                                : 'bg-teal-500/15 text-teal-300'
+                              : isLightTheme
+                              ? 'text-slate-700 hover:bg-slate-100'
+                              : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
+                          }`}
+                        >
+                          <span>{ind.fullLabel}</span>
+                          <span
+                            className={`flex h-4 w-4 items-center justify-center rounded border ${
+                              active
+                                ? 'border-teal-500 bg-teal-600 text-white'
+                                : isLightTheme
+                                ? 'border-slate-300 bg-white'
+                                : 'border-[#333947] bg-[#0F131A]'
+                            }`}
+                          >
+                            {active && <Check className="h-3 w-3" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="toolbar-scroll flex min-w-0 flex-1 items-center justify-between gap-0.5 overflow-x-auto">
+              <div className="flex shrink-0 items-center gap-0.5">
+                {/* Timeframe */}
+                <button
+                  ref={mobileIntervalBtnRef}
+                  type="button"
+                  onClick={() => {
+                    setIntervalMenuOpen((v) => !v);
+                    setChartStyleMenuOpen(false);
+                    setIndicatorsMenuOpen(false);
+                  }}
+                  aria-haspopup="menu"
+                  aria-expanded={intervalMenuOpen}
+                  title="Change Timeframe"
+                  className={`inline-flex h-8 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 font-mono text-xs font-semibold transition-colors ${
+                    intervalMenuOpen ? ghostActive : ghostBtn
+                  }`}
+                >
+                  <span>{interval}</span>
+                  <ChevronDown className="h-3 w-3 opacity-60" />
+                </button>
+
+                {/* Chart Style */}
+                <button
+                  ref={mobileChartStyleBtnRef}
+                  type="button"
+                  onClick={() => {
+                    setChartStyleMenuOpen((v) => !v);
+                    setIntervalMenuOpen(false);
+                    setIndicatorsMenuOpen(false);
+                  }}
+                  aria-haspopup="menu"
+                  aria-expanded={chartStyleMenuOpen}
+                  title={`Chart Type: ${activeStyleObj.label}`}
+                  className={`inline-flex h-8 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 text-xs font-medium transition-colors ${
+                    chartStyleMenuOpen ? ghostActive : ghostBtn
+                  }`}
+                >
+                  <ActiveStyleIcon className="h-4 w-4" />
+                  <ChevronDown className="h-3 w-3 opacity-60" />
+                </button>
+
+                {/* Indicators */}
+                <button
+                  ref={mobileIndicatorsBtnRef}
+                  type="button"
+                  onClick={() => {
+                    setIndicatorsMenuOpen((v) => !v);
+                    setIntervalMenuOpen(false);
+                    setChartStyleMenuOpen(false);
+                  }}
+                  aria-haspopup="menu"
+                  aria-expanded={indicatorsMenuOpen}
+                  title="Select Chart Indicators"
+                  className={`inline-flex h-8 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 text-xs font-medium transition-colors ${
+                    activeIndicators.length > 0 || indicatorsMenuOpen ? ghostActive : ghostBtn
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  {activeIndicators.length > 0 && (
+                    <span className="font-mono text-[10px] font-bold">
+                      {activeIndicators.length}
+                    </span>
+                  )}
+                  <ChevronDown className="h-3 w-3 opacity-60" />
+                </button>
+
+                {/* Replay */}
+                <button
+                  type="button"
+                  disabled={totalCandles < 3}
+                  onClick={() => {
+                    setIntervalMenuOpen(false);
+                    setChartStyleMenuOpen(false);
+                    setIndicatorsMenuOpen(false);
+                    if (replayPhase === 'off') {
+                      setActiveTool('cursor');
+                      setSelectedDrawingId(null);
+                      setReplayPhase('selecting');
+                    } else {
+                      setReplayPhase('off');
+                      setReplayCutoffIndex(null);
+                    }
+                  }}
+                  title={isReplayActive ? 'Exit Bar Replay' : 'Bar Replay'}
+                  aria-label={isReplayActive ? 'Exit Bar Replay' : 'Bar Replay'}
+                  className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                    isReplayActive ? ghostActive : ghostBtn
+                  }`}
+                >
+                  <Rewind className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className={dividerCls} />
+
+              <div className="flex shrink-0 items-center gap-0.5">
+                {/* Undo / Redo */}
+                <button
+                  type="button"
+                  onClick={handleUndoDrawings}
+                  disabled={historyCounts.undo === 0}
+                  title="Undo drawing change"
+                  aria-label="Undo drawing change"
+                  className={`inline-flex h-8 w-7 items-center justify-center rounded-md transition-colors disabled:cursor-not-allowed disabled:opacity-35 ${ghostBtn}`}
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRedoDrawings}
+                  disabled={historyCounts.redo === 0}
+                  title="Redo drawing change"
+                  aria-label="Redo drawing change"
+                  className={`inline-flex h-8 w-7 items-center justify-center rounded-md transition-colors disabled:cursor-not-allowed disabled:opacity-35 ${ghostBtn}`}
+                >
+                  <Redo2 className="h-3.5 w-3.5" />
+                </button>
+
+                {/* Live / Closed */}
+                {!isAssetMarketOpen ? (
+                  <div
+                    className={`inline-flex h-8 w-7 items-center justify-center rounded-md ${
+                      isLightTheme ? 'bg-amber-50 text-amber-700' : 'bg-amber-500/10 text-amber-300'
+                    }`}
+                    title="Market Closed"
+                  >
+                    <Clock className="h-3.5 w-3.5" />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setLiveStreaming((v) => !v)}
+                    aria-label={liveStreaming ? 'Pause Live Stream' : 'Resume Live Stream'}
+                    title={liveStreaming ? 'Live streaming (tap to pause)' : 'Paused (tap to resume)'}
+                    className={`inline-flex h-8 w-7 items-center justify-center rounded-md transition-colors ${
+                      liveStreaming
+                        ? isLightTheme
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-[#26A69A]/12 text-[#26A69A]'
+                        : ghostBtn
+                    }`}
+                  >
+                    <Activity className="h-3.5 w-3.5" />
+                  </button>
+                )}
+
+                {/* Layouts */}
+                <button
+                  type="button"
+                  onClick={() => setLayoutsOpen((v) => !v)}
+                  aria-label="Saved Layouts"
+                  title="Save layout and inspect drawings"
+                  className={`relative inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
+                    layoutsOpen || activeLayout ? ghostActive : ghostBtn
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  {activeLayout && hasUnsavedChanges && (
+                    <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-amber-400" />
+                  )}
+                </button>
+
+                {activeLayout && (
+                  <button
+                    type="button"
+                    onClick={() => handleUpdateLayout(activeLayout.id)}
+                    aria-label={`Save changes to ${activeLayout.name}`}
+                    title={`Save changes to "${activeLayout.name}"`}
+                    className={`inline-flex h-8 w-7 items-center justify-center rounded-md transition-colors ${
+                      layoutSaveFeedback
+                        ? 'bg-emerald-600 text-white'
+                        : hasUnsavedChanges
+                        ? 'bg-teal-600 text-white'
+                        : ghostBtn
+                    }`}
+                  >
+                    {layoutSaveFeedback ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Save className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
+
+                {/* Fullscreen */}
+                <button
+                  type="button"
+                  onClick={handleToggleFullscreen}
+                  aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                  title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                  className={`inline-flex h-8 w-7 items-center justify-center rounded-md transition-colors ${
+                    isFullscreen ? ghostActive : ghostBtn
+                  }`}
+                >
+                  {isFullscreen ? (
+                    <Minimize className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize className="h-3.5 w-3.5" />
+                  )}
+                </button>
+
+                {/* Watchlist */}
+                <button
+                  type="button"
+                  onClick={() => setWatchlistOpen((v) => !v)}
+                  aria-label={watchlistOpen ? 'Close Market Watchlist' : 'Open Market Watchlist'}
+                  title={watchlistOpen ? 'Close Market Watchlist' : 'Open Market Watchlist'}
+                  className={`inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
+                    watchlistOpen ? ghostActive : ghostBtn
+                  }`}
+                >
+                  {watchlistOpen ? (
+                    <PanelRightClose className="h-3.5 w-3.5" />
+                  ) : (
+                    <PanelRightOpen className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
+          </nav>
         </div>
 
         {/* Desktop Watchlist Sidebar */}

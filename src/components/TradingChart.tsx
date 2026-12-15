@@ -358,6 +358,21 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   onCancelReplaySelect,
 }) => {
   const isLightTheme = settings.theme === 'light';
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false
+  );
+  const isCompactViewportRef = useRef(isCompactViewport);
+  isCompactViewportRef.current = isCompactViewport;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const sync = () => setIsCompactViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
   const timeFmts = useMemo(() => createChartTimeFormatters(settings.timezone), [settings.timezone]);
   const settingsRef = useRef(settings);
   const timeFmtsRef = useRef(timeFmts);
@@ -572,7 +587,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const chart = chartRef.current;
     const series = mainSeriesRef.current;
     if (!el || !chart || !series) return null;
-    const priceAxisWidth = chart.priceScale('right').width() || 82;
+    const priceAxisWidth =
+      chart.priceScale('right').width() || (isCompactViewportRef.current ? 54 : 82);
     const timeAxisHeight = chart.timeScale().height() || 28;
     return {
       timeToX: (t) => {
@@ -1223,7 +1239,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         background: { type: ColorType.Solid, color: curSettings.chartBgColor },
         textColor: curSettings.axisTextColor,
         fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-        fontSize: 11,
+        fontSize: isCompactViewportRef.current ? 10 : 11,
       },
       grid: {
         vertLines: { visible: curSettings.gridVisible, color: curSettings.gridColor },
@@ -1258,7 +1274,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       },
       rightPriceScale: {
         borderColor: borderCol,
-        minimumWidth: 82,
+        minimumWidth: isCompactViewportRef.current ? 54 : 82,
         scaleMargins: {
           top: 0.08,
           bottom: activeIndicators.includes('volume')
@@ -1714,6 +1730,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       layout: {
         background: { type: ColorType.Solid, color: settings.chartBgColor },
         textColor: settings.axisTextColor,
+        fontSize: isCompactViewport ? 10 : 11,
       },
       grid: {
         vertLines: { visible: settings.gridVisible, color: settings.gridColor },
@@ -1729,7 +1746,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           labelBackgroundColor: isLightTheme ? '#334155' : '#1E293B',
         },
       },
-      rightPriceScale: { borderColor: borderCol },
+      rightPriceScale: {
+        borderColor: borderCol,
+        minimumWidth: isCompactViewport ? 54 : 82,
+      },
       timeScale: {
         borderColor: borderCol,
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
@@ -1817,7 +1837,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
 
     requestAnimationFrame(() => renderOverlayRef.current());
-  }, [settings, isLightTheme, timeFmts, chartStyle, activeIndicators, interval]);
+  }, [settings, isLightTheme, timeFmts, chartStyle, activeIndicators, interval, isCompactViewport]);
 
   // Sync horizontal price lines independently without recreating the chart or moving scroll position
   useEffect(() => {
@@ -3044,15 +3064,22 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       style={{ backgroundColor: settings.chartBgColor }}
     >
       {/* Borderless Transparent OHLCV + Candle Countdown Legend */}
-      <div className="pointer-events-none absolute top-2.5 left-3 z-20 flex max-w-[calc(100%-96px)] flex-col gap-0.5 select-none">
+      <div className="pointer-events-none absolute top-2.5 left-3 z-20 flex max-w-[calc(100%-68px)] flex-col gap-0.5 select-none lg:max-w-[calc(100%-96px)]">
         {/* Line 1: Symbol · Timeframe · Live Status · OHLC + Change */}
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
           <span
-            className="font-display text-[13px] font-semibold leading-tight"
+            className="font-display text-xs font-semibold leading-tight lg:text-[13px]"
             style={{ color: legendPrimaryColor }}
           >
-            {assetName ? `${assetName} · ` : ''}
-            {displaySymbol} · {interval}
+            {assetName ? (
+              <>
+                {assetName} ·{' '}
+                <span className="hidden lg:inline">{displaySymbol} · </span>
+              </>
+            ) : (
+              `${displaySymbol} · `
+            )}
+            {interval}
           </span>
 
           {isReplayMode ? (
@@ -3092,7 +3119,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           )}
 
           {readout && (
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11.5px] tabular-nums">
+            <div className="hidden flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11.5px] tabular-nums lg:flex">
               <span style={{ color: legendLabelColor }}>
                 O
                 <span className="ml-0.5" style={{ color: ohlcValueColor }}>
@@ -3145,7 +3172,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             activeIndicators.includes('orderflow') ||
             loadingMoreHistory ||
             (latestTick?.bid !== undefined && latestTick?.ask !== undefined)) && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] tabular-nums">
+            <div className="hidden flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] tabular-nums lg:flex">
               {readout.volume > 0 && (
                 <span style={{ color: legendLabelColor }}>
                   Vol{' '}
@@ -3228,7 +3255,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       {/* Active Drawing Tool Hint */}
       {activeTool !== 'cursor' && (
         <div
-          className={`absolute top-3 right-24 z-20 flex items-center gap-2 rounded border px-2.5 py-1 text-[11px] font-medium ${
+          className={`absolute top-3 right-16 z-20 flex max-w-[calc(100%-80px)] items-center gap-2 rounded border px-2.5 py-1 text-[11px] font-medium lg:right-24 lg:max-w-none ${
             isLightTheme
               ? 'border-teal-500/50 bg-white/95 text-teal-700 shadow-xs'
               : 'border-teal-500/40 bg-[#131722]/90 text-teal-300'
@@ -3282,7 +3309,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       {/* Selected Drawing Interactive Edit Bar */}
       {activeTool === 'cursor' && selectedDrawing && (
         <div
-          className={`absolute top-3 right-24 z-20 flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-[11px] shadow-lg backdrop-blur-xs ${
+          className={`absolute top-3 right-16 z-20 flex max-w-[calc(100%-80px)] flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-[11px] shadow-lg backdrop-blur-xs lg:right-24 lg:max-w-none lg:flex-nowrap ${
             isLightTheme
               ? 'border-slate-200 bg-white/95 text-slate-800'
               : 'border-[#2A2E39] bg-[#131722]/95 text-slate-200'
@@ -3571,7 +3598,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
           return (
             <div
-              className="pointer-events-none absolute right-0.5 z-[22] flex min-w-[78px] flex-col items-end rounded-l px-1.5 py-0.5 font-mono leading-tight tabular-nums"
+              className="pointer-events-none absolute right-0.5 z-[22] flex min-w-[52px] flex-col items-end rounded-l px-1 py-0.5 font-mono leading-tight tabular-nums lg:min-w-[78px] lg:px-1.5"
               style={{
                 top: `${Math.round(
                   priceTagY - (settings.showCountdown && !isReplayMode && marketOpen ? 12 : 8)
@@ -3582,12 +3609,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 boxShadow: tagShadow,
               }}
             >
-              <span className="text-[11px] font-semibold">
+              <span className="text-[10px] font-semibold lg:text-[11px]">
                 {formatMarketPrice(liveReadout.close, assetClass, symbol)}
               </span>
               {settings.showCountdown && !isReplayMode && marketOpen && (
                 <span
-                  className="text-[10px] font-medium"
+                  className="text-[9px] font-medium lg:text-[10px]"
                   style={{ color: tagCountdownColor }}
                 >
                   {countdownText}
@@ -3653,7 +3680,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
       {/* Quiet Timezone Metadata Label */}
       <span
-        className={`pointer-events-none absolute right-24 bottom-9 z-10 select-none font-mono text-[11px] ${mutedText}`}
+        className={`pointer-events-none absolute right-15 bottom-9 z-10 select-none font-mono text-[10px] lg:right-24 lg:text-[11px] ${mutedText}`}
       >
         {timeFmts.badgeText}
       </span>
@@ -3661,7 +3688,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       {/* Interactive Chart & Drawing Viewport */}
       <div
         ref={viewportRef}
-        className="relative h-full min-h-[420px] w-full flex-1"
+        className="relative h-full min-h-[240px] w-full flex-1 lg:min-h-[420px]"
         onPointerDownCapture={handleViewportPointerDownCapture}
         onPointerMoveCapture={handleViewportPointerMoveCapture}
         onPointerUpCapture={handleViewportPointerUpCapture}
@@ -3688,7 +3715,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         {/* Bar Replay Cut-Point Selection Overlay */}
         {replaySelecting && (
           <div
-            className="absolute top-0 right-[82px] bottom-[28px] left-0 z-25 cursor-crosshair"
+            className="absolute top-0 right-[54px] bottom-[28px] left-0 z-25 cursor-crosshair lg:right-[82px]"
             onPointerMove={(e) => {
               const el = containerRef.current;
               const chart = chartRef.current;
@@ -3730,7 +3757,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         {/* Interactive Drawing Capture Layer (only intercepts pointer when a drawing tool is active) */}
         {!replaySelecting && activeTool !== 'cursor' && (
           <div
-            className="absolute top-0 right-[82px] bottom-[28px] left-0 z-15 cursor-crosshair"
+            className="absolute top-0 right-[54px] bottom-[28px] left-0 z-15 cursor-crosshair lg:right-[82px]"
             onPointerDown={handleDrawPointerDown}
             onPointerMove={handleDrawPointerMove}
             onPointerUp={handleDrawPointerUp}
