@@ -84,6 +84,40 @@ const PolylinePathIcon: React.FC<{ className?: string }> = ({ className }) => (
   </svg>
 );
 
+const LongPositionIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <rect x="4" y="4" width="16" height="9" rx="1" fill="#26A69A" fillOpacity="0.24" stroke="#26A69A" />
+    <rect x="4" y="13" width="16" height="6" rx="1" fill="#EF5350" fillOpacity="0.22" stroke="#EF5350" />
+    <line x1="3" y1="13" x2="21" y2="13" stroke="currentColor" strokeWidth="1.7" />
+    <path d="M12 10V6.5M12 6.5l-2 2M12 6.5l2 2" stroke="#26A69A" strokeWidth="1.6" />
+  </svg>
+);
+
+const ShortPositionIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <rect x="4" y="5" width="16" height="6" rx="1" fill="#EF5350" fillOpacity="0.22" stroke="#EF5350" />
+    <rect x="4" y="11" width="16" height="9" rx="1" fill="#26A69A" fillOpacity="0.24" stroke="#26A69A" />
+    <line x1="3" y1="11" x2="21" y2="11" stroke="currentColor" strokeWidth="1.7" />
+    <path d="M12 14v3.5M12 17.5l-2-2M12 17.5l2-2" stroke="#EF5350" strokeWidth="1.6" />
+  </svg>
+);
+
 interface ToolOption {
   id: DrawingToolId;
   label: string;
@@ -139,6 +173,21 @@ const STANDALONE_TOP_TOOLS: ToolOption[] = [
     label: 'Measure Pips & Price Range (A → B)',
     shortLabel: 'Measure Pips',
     icon: Ruler,
+  },
+];
+
+const POSITION_TOOLS: ToolOption[] = [
+  {
+    id: 'long',
+    label: 'Long Position (click to place R:R target & stop)',
+    shortLabel: 'Long Position',
+    icon: LongPositionIcon,
+  },
+  {
+    id: 'short',
+    label: 'Short Position (click to place R:R target & stop)',
+    shortLabel: 'Short Position',
+    icon: ShortPositionIcon,
   },
 ];
 
@@ -411,6 +460,35 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
           wavesRowRef,
           'Open all wave drawing tools'
         )}
+
+        {/* Long & Short Position Tools */}
+        {POSITION_TOOLS.map((tool) => {
+          const Icon = tool.icon;
+          const active = activeTool === tool.id;
+          return (
+            <button
+              key={tool.id}
+              type="button"
+              onClick={() => {
+                onSelectTool(tool.id);
+                setOpenFlyout(null);
+              }}
+              title={tool.label}
+              aria-label={tool.label}
+              className={`flex h-7.5 w-9.5 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                active
+                  ? isLightTheme
+                    ? 'border-teal-500 bg-teal-50 text-teal-700'
+                    : 'border-teal-500/60 bg-teal-500/20 text-teal-300'
+                  : isLightTheme
+                  ? 'border-transparent text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                  : 'border-transparent text-slate-400 hover:bg-[#1E222D] hover:text-slate-100'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+            </button>
+          );
+        })}
 
         {STANDALONE_BOTTOM_TOOLS.map((tool) => {
           const Icon = tool.icon;

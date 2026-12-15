@@ -8,17 +8,17 @@ import {
   Clock,
   Layers,
   LineChart,
+  Maximize,
+  Minimize,
   PanelRightClose,
   PanelRightOpen,
   Pause,
   Play,
   Plus,
-  RefreshCw,
   Rewind,
   Save,
   Scissors,
   Search,
-  Settings,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -80,7 +80,15 @@ const QUICK_MARKETS: { label: string; symbol: string }[] = [
   { label: 'WTI Oil', symbol: 'CL=F' },
 ];
 
-const INTERVALS: ChartInterval[] = ['1m', '5m', '15m', '1h', '4h', '1D', '1W'];
+const INTERVALS: { id: ChartInterval; label: string }[] = [
+  { id: '1m', label: '1 Minute' },
+  { id: '5m', label: '5 Minutes' },
+  { id: '15m', label: '15 Minutes' },
+  { id: '1h', label: '1 Hour' },
+  { id: '4h', label: '4 Hours' },
+  { id: '1D', label: '1 Day' },
+  { id: '1W', label: '1 Week' },
+];
 
 const CHART_STYLES: { id: ChartStyle; label: string; icon: typeof CandlestickChart }[] = [
   { id: 'candles', label: 'Candles', icon: CandlestickChart },
@@ -270,8 +278,10 @@ export default function App() {
     }
   });
   const [layoutSaveFeedback, setLayoutSaveFeedback] = useState(false);
+  const [intervalMenuOpen, setIntervalMenuOpen] = useState(false);
   const [chartStyleMenuOpen, setChartStyleMenuOpen] = useState(false);
   const [indicatorsMenuOpen, setIndicatorsMenuOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [replayPhase, setReplayPhase] = useState<'off' | 'selecting' | 'paused' | 'playing'>('off');
   const [replayCutoffIndex, setReplayCutoffIndex] = useState<number | null>(null);
   const [replaySpeedMs, setReplaySpeedMs] = useState<number>(800);
@@ -285,6 +295,7 @@ export default function App() {
     nonce: number;
   } | null>(null);
 
+  const intervalMenuRef = useRef<HTMLDivElement>(null);
   const chartStyleMenuRef = useRef<HTMLDivElement>(null);
   const indicatorsMenuRef = useRef<HTMLDivElement>(null);
   const chartCacheRef = useRef<
@@ -428,9 +439,39 @@ export default function App() {
   }, [activeLayoutId]);
 
   useEffect(() => {
-    if (!chartStyleMenuOpen && !indicatorsMenuOpen) return;
+    const syncFullscreen = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    syncFullscreen();
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+    };
+  }, []);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denial in restricted iframe contexts
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!intervalMenuOpen && !chartStyleMenuOpen && !indicatorsMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
+      if (
+        intervalMenuOpen &&
+        intervalMenuRef.current &&
+        !intervalMenuRef.current.contains(target)
+      ) {
+        setIntervalMenuOpen(false);
+      }
       if (
         chartStyleMenuOpen &&
         chartStyleMenuRef.current &&
@@ -448,6 +489,7 @@ export default function App() {
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        setIntervalMenuOpen(false);
         setChartStyleMenuOpen(false);
         setIndicatorsMenuOpen(false);
       }
@@ -458,7 +500,7 @@ export default function App() {
       document.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [chartStyleMenuOpen, indicatorsMenuOpen]);
+  }, [intervalMenuOpen, chartStyleMenuOpen, indicatorsMenuOpen]);
 
   useEffect(() => {
     try {
@@ -575,6 +617,7 @@ export default function App() {
 
       if (/^[0-9]$/.test(e.key)) {
         e.preventDefault();
+        setIntervalMenuOpen(false);
         setChartStyleMenuOpen(false);
         setIndicatorsMenuOpen(false);
         setIntervalPrompt({ query: e.key });
@@ -583,6 +626,7 @@ export default function App() {
 
       if (/^[a-zA-Z]$/.test(e.key)) {
         e.preventDefault();
+        setIntervalMenuOpen(false);
         setChartStyleMenuOpen(false);
         setIndicatorsMenuOpen(false);
         setSearchMode('switch');
@@ -1582,20 +1626,69 @@ export default function App() {
 
             {/* Timeframes, Styles, Indicators & Live Controls */}
             <div className="flex flex-wrap items-center gap-2">
-              {/* Timeframes */}
-              <div className={`flex items-center rounded-md p-0.5 ${segmentBg}`}>
-                {INTERVALS.map((tf) => (
-                  <button
-                    key={tf}
-                    type="button"
-                    onClick={() => setIntervalState(tf)}
-                    className={`whitespace-nowrap rounded px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
-                      interval === tf ? activeTabClass : inactiveTabClass
+              {/* Timeframe Dropdown */}
+              <div ref={intervalMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIntervalMenuOpen((v) => !v);
+                    setChartStyleMenuOpen(false);
+                    setIndicatorsMenuOpen(false);
+                  }}
+                  aria-haspopup="menu"
+                  aria-expanded={intervalMenuOpen}
+                  title="Change Timeframe (or type number on keyboard)"
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+                    intervalMenuOpen ? activeAccentBtn : borderBtnIdle
+                  }`}
+                >
+                  <Clock className="h-3.5 w-3.5" />
+                  <span>{interval}</span>
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                </button>
+
+                {intervalMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Chart Timeframe"
+                    className={`absolute top-full left-0 z-40 mt-1.5 w-40 rounded-lg border p-1 shadow-xl backdrop-blur-sm ${
+                      isLightTheme
+                        ? 'border-slate-200 bg-white text-slate-800'
+                        : 'border-[#2A2E39] bg-[#131722] text-slate-100'
                     }`}
                   >
-                    {tf}
-                  </button>
-                ))}
+                    {INTERVALS.map((tf) => {
+                      const selected = interval === tf.id;
+                      return (
+                        <button
+                          key={tf.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            setIntervalState(tf.id);
+                            setIntervalMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                            selected
+                              ? isLightTheme
+                                ? 'bg-teal-50 text-teal-700'
+                                : 'bg-teal-500/15 text-teal-300'
+                              : isLightTheme
+                              ? 'text-slate-700 hover:bg-slate-100'
+                              : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <span className="w-7 font-mono text-[11px] font-semibold">{tf.id}</span>
+                            <span className="text-[11px] opacity-80">{tf.label}</span>
+                          </span>
+                          {selected && <Check className="h-3.5 w-3.5 text-teal-500" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Chart Style Dropdown */}
@@ -1609,6 +1702,7 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setChartStyleMenuOpen((v) => !v);
+                        setIntervalMenuOpen(false);
                         setIndicatorsMenuOpen(false);
                       }}
                       aria-haspopup="menu"
@@ -1676,6 +1770,7 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setIndicatorsMenuOpen((v) => !v);
+                    setIntervalMenuOpen(false);
                     setChartStyleMenuOpen(false);
                   }}
                   aria-haspopup="menu"
@@ -1764,6 +1859,7 @@ export default function App() {
                 type="button"
                 disabled={totalCandles < 3}
                 onClick={() => {
+                  setIntervalMenuOpen(false);
                   setChartStyleMenuOpen(false);
                   setIndicatorsMenuOpen(false);
                   if (replayPhase === 'off') {
@@ -1877,27 +1973,18 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => setSettingsOpen(true)}
-                aria-label="Open Chart Settings"
-                title="Chart Settings (Layout Theme, Candle Colors, Time Zone)"
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                  settingsOpen ? activeAccentBtn : borderBtnIdle
+                onClick={handleToggleFullscreen}
+                aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                className={`rounded border p-1.5 transition-colors ${
+                  isFullscreen ? activeAccentBtn : borderBtnIdle
                 }`}
               >
-                <Settings className="h-3.5 w-3.5" />
-                <span className="hidden xl:inline">Settings</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  fetchActiveChart(false);
-                  fetchWatchlistQuotes();
-                }}
-                aria-label="Refresh chart data"
-                className={`rounded border p-1.5 transition-colors ${borderBtnIdle}`}
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${chartLoading ? 'animate-spin' : ''}`} />
+                {isFullscreen ? (
+                  <Minimize className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize className="h-3.5 w-3.5" />
+                )}
               </button>
 
               <button
@@ -2189,6 +2276,10 @@ export default function App() {
                   onClearPriceLevels={handleClearPriceLevels}
                   onDeleteDrawingById={handleDeleteDrawingById}
                   onOpenSettings={() => setSettingsOpen(true)}
+                  onRefresh={() => {
+                    fetchActiveChart(false);
+                    fetchWatchlistQuotes();
+                  }}
                   onRequestSilentRefresh={handleRequestSilentRefresh}
                   focusDrawingRequest={focusDrawingRequest}
                   focusTimeRequest={focusTimeRequest}

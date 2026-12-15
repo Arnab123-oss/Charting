@@ -100,6 +100,8 @@ export type DrawingToolId =
   | 'vline'
   | 'elliott'
   | 'polyline'
+  | 'long'
+  | 'short'
   | 'measure'
   | 'fib'
   | 'rect'

@@ -80,6 +80,10 @@ export function getDrawingTypeLabel(type: ChartDrawing['type']): string {
       return 'Elliott Wave (0-5)';
     case 'polyline':
       return 'Multi-Point Path';
+    case 'long':
+      return 'Long Position';
+    case 'short':
+      return 'Short Position';
     case 'measure':
       return 'Measure Scale';
     case 'fib':
@@ -106,6 +110,76 @@ export function getTextBoxDimensions(
   const metrics = ctx.measureText(text);
   ctx.restore();
   return { width: Math.max(36, metrics.width + 14), height };
+}
+
+function getSegmentEndpointCursor(x0: number, y0: number, x1: number, y1: number): string {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  if (ax < 1 && ay < 1) return 'nwse-resize';
+  if (ay <= ax * 0.4) return 'ew-resize';
+  if (ax <= ay * 0.4) return 'ns-resize';
+  return dx * dy >= 0 ? 'nwse-resize' : 'nesw-resize';
+}
+
+function buildBoxHandles(minX: number, maxX: number, minY: number, maxY: number): DrawingHandle[] {
+  const midX = (minX + maxX) / 2;
+  const midY = (minY + maxY) / 2;
+  const handles: DrawingHandle[] = [
+    { id: 'tl', x: minX, y: minY, cursor: 'nwse-resize' },
+    { id: 'tr', x: maxX, y: minY, cursor: 'nesw-resize' },
+    { id: 'bl', x: minX, y: maxY, cursor: 'nesw-resize' },
+    { id: 'br', x: maxX, y: maxY, cursor: 'nwse-resize' },
+  ];
+  if (maxX - minX >= 24) {
+    handles.push({ id: 't', x: midX, y: minY, cursor: 'ns-resize' });
+    handles.push({ id: 'b', x: midX, y: maxY, cursor: 'ns-resize' });
+  }
+  if (maxY - minY >= 24) {
+    handles.push({ id: 'l', x: minX, y: midY, cursor: 'ew-resize' });
+    handles.push({ id: 'r', x: maxX, y: midY, cursor: 'ew-resize' });
+  }
+  return handles;
+}
+
+function hitTestBoxEdgeOrCorner(
+  px: number,
+  py: number,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number
+): { handleId: HandleKind; cursor: string } | null {
+  const outTol = 8;
+  const cornerTol = 10;
+  const inPadX = Math.min(7, Math.max(2, (maxX - minX) * 0.25));
+  const inPadY = Math.min(7, Math.max(2, (maxY - minY) * 0.25));
+
+  if (Math.hypot(px - minX, py - minY) <= cornerTol) return { handleId: 'tl', cursor: 'nwse-resize' };
+  if (Math.hypot(px - maxX, py - minY) <= cornerTol) return { handleId: 'tr', cursor: 'nesw-resize' };
+  if (Math.hypot(px - minX, py - maxY) <= cornerTol) return { handleId: 'bl', cursor: 'nesw-resize' };
+  if (Math.hypot(px - maxX, py - maxY) <= cornerTol) return { handleId: 'br', cursor: 'nwse-resize' };
+
+  const withinX = px >= minX - outTol && px <= maxX + outTol;
+  const withinY = py >= minY - outTol && py <= maxY + outTol;
+
+  const onTop = withinX && py >= minY - outTol && py <= minY + inPadY;
+  const onBottom = withinX && py >= maxY - inPadY && py <= maxY + outTol;
+  const onLeft = withinY && px >= minX - outTol && px <= minX + inPadX;
+  const onRight = withinY && px >= maxX - inPadX && px <= maxX + outTol;
+
+  if (onTop && onLeft) return { handleId: 'tl', cursor: 'nwse-resize' };
+  if (onTop && onRight) return { handleId: 'tr', cursor: 'nesw-resize' };
+  if (onBottom && onLeft) return { handleId: 'bl', cursor: 'nesw-resize' };
+  if (onBottom && onRight) return { handleId: 'br', cursor: 'nwse-resize' };
+
+  if (onTop) return { handleId: 't', cursor: 'ns-resize' };
+  if (onBottom) return { handleId: 'b', cursor: 'ns-resize' };
+  if (onLeft) return { handleId: 'l', cursor: 'ew-resize' };
+  if (onRight) return { handleId: 'r', cursor: 'ew-resize' };
+
+  return null;
 }
 
 export function getDrawingHandles(
@@ -137,60 +211,58 @@ export function getDrawingHandles(
   }
 
   if (
-    (drawing.type === 'trendline' || drawing.type === 'ray' || drawing.type === 'measure') &&
+    (drawing.type === 'trendline' || drawing.type === 'ray') &&
     drawing.points.length >= 2
   ) {
     const x0 = timeToX(drawing.points[0].time);
     const y0 = priceToY(drawing.points[0].price);
     const x1 = timeToX(drawing.points[1].time);
     const y1 = priceToY(drawing.points[1].price);
+    const cursor =
+      x0 !== null && y0 !== null && x1 !== null && y1 !== null
+        ? getSegmentEndpointCursor(x0, y0, x1, y1)
+        : 'nwse-resize';
     const out: DrawingHandle[] = [];
-    if (x0 !== null && y0 !== null) out.push({ id: 'p0', x: x0, y: y0, cursor: 'grab' });
-    if (x1 !== null && y1 !== null) out.push({ id: 'p1', x: x1, y: y1, cursor: 'grab' });
+    if (x0 !== null && y0 !== null) out.push({ id: 'p0', x: x0, y: y0, cursor });
+    if (x1 !== null && y1 !== null) out.push({ id: 'p1', x: x1, y: y1, cursor });
     return out;
   }
 
   if ((drawing.type === 'elliott' || drawing.type === 'polyline') && drawing.points.length >= 2) {
+    const coords = drawing.points.map((pt) => ({
+      x: timeToX(pt.time),
+      y: priceToY(pt.price),
+    }));
     const out: DrawingHandle[] = [];
-    drawing.points.forEach((pt, idx) => {
-      const x = timeToX(pt.time);
-      const y = priceToY(pt.price);
-      if (x !== null && y !== null) {
-        out.push({ id: `p${idx}`, x, y, cursor: 'grab' });
-      }
+    coords.forEach((c, idx) => {
+      if (c.x === null || c.y === null) return;
+      const neighbor =
+        idx < coords.length - 1 && coords[idx + 1].x !== null && coords[idx + 1].y !== null
+          ? coords[idx + 1]
+          : idx > 0 && coords[idx - 1].x !== null && coords[idx - 1].y !== null
+          ? coords[idx - 1]
+          : null;
+      const cursor =
+        neighbor && neighbor.x !== null && neighbor.y !== null
+          ? getSegmentEndpointCursor(c.x, c.y, neighbor.x, neighbor.y)
+          : 'nwse-resize';
+      out.push({ id: `p${idx}`, x: c.x, y: c.y, cursor });
     });
     return out;
   }
 
-  if (drawing.type === 'rect' && drawing.points.length >= 2) {
+  if ((drawing.type === 'rect' || drawing.type === 'measure') && drawing.points.length >= 2) {
     const x0 = timeToX(drawing.points[0].time);
     const y0 = priceToY(drawing.points[0].price);
     const x1 = timeToX(drawing.points[1].time);
     const y1 = priceToY(drawing.points[1].price);
     if (x0 === null || y0 === null || x1 === null || y1 === null) return [];
-
-    const left = Math.min(x0, x1);
-    const right = Math.max(x0, x1);
-    const top = Math.min(y0, y1);
-    const bottom = Math.max(y0, y1);
-    const midX = (left + right) / 2;
-    const midY = (top + bottom) / 2;
-
-    const handles: DrawingHandle[] = [
-      { id: 'tl', x: left, y: top, cursor: 'nwse-resize' },
-      { id: 'tr', x: right, y: top, cursor: 'nesw-resize' },
-      { id: 'bl', x: left, y: bottom, cursor: 'nesw-resize' },
-      { id: 'br', x: right, y: bottom, cursor: 'nwse-resize' },
-    ];
-    if (right - left >= 24) {
-      handles.push({ id: 't', x: midX, y: top, cursor: 'ns-resize' });
-      handles.push({ id: 'b', x: midX, y: bottom, cursor: 'ns-resize' });
-    }
-    if (bottom - top >= 24) {
-      handles.push({ id: 'l', x: left, y: midY, cursor: 'ew-resize' });
-      handles.push({ id: 'r', x: right, y: midY, cursor: 'ew-resize' });
-    }
-    return handles;
+    return buildBoxHandles(
+      Math.min(x0, x1),
+      Math.max(x0, x1),
+      Math.min(y0, y1),
+      Math.max(y0, y1)
+    );
   }
 
   if (drawing.type === 'fib' && drawing.points.length >= 2) {
@@ -202,13 +274,9 @@ export function getDrawingHandles(
 
     const leftX = Math.min(x0, x1);
     const rightX = Math.max(Math.max(x0, x1), leftX + 90);
-    const midY = (y0 + y1) / 2;
-    return [
-      { id: 'p0', x: x0, y: y0, cursor: 'grab' },
-      { id: 'p1', x: x1, y: y1, cursor: 'grab' },
-      { id: 'l', x: leftX, y: midY, cursor: 'ew-resize' },
-      { id: 'r', x: rightX, y: midY, cursor: 'ew-resize' },
-    ];
+    const minY = Math.min(y0, y1);
+    const maxY = Math.max(y0, y1);
+    return buildBoxHandles(leftX, rightX, minY, maxY);
   }
 
   if (drawing.type === 'brush' && drawing.points.length >= 2) {
@@ -226,15 +294,200 @@ export function getDrawingHandles(
       if (y > maxY) maxY = y;
     }
     if (!Number.isFinite(minX)) return [];
+    return buildBoxHandles(minX, maxX, minY, maxY);
+  }
+
+  if ((drawing.type === 'long' || drawing.type === 'short') && drawing.points.length >= 3) {
+    const x0 = timeToX(drawing.points[0].time);
+    const yEntry = priceToY(drawing.points[0].price);
+    const x1 = timeToX(drawing.points[1].time);
+    const yTp = priceToY(drawing.points[1].price);
+    const ySl = priceToY(drawing.points[2].price);
+    if (x0 === null || yEntry === null || x1 === null || yTp === null || ySl === null) return [];
+    const minX = Math.min(x0, x1);
+    const maxX = Math.max(x0, x1);
+    const minY = Math.min(yEntry, yTp, ySl);
+    const maxY = Math.max(yEntry, yTp, ySl);
+    const midX = (minX + maxX) / 2;
     return [
-      { id: 'tl', x: minX, y: minY, cursor: 'nwse-resize' },
-      { id: 'tr', x: maxX, y: minY, cursor: 'nesw-resize' },
-      { id: 'bl', x: minX, y: maxY, cursor: 'nesw-resize' },
-      { id: 'br', x: maxX, y: maxY, cursor: 'nwse-resize' },
+      ...buildBoxHandles(minX, maxX, minY, maxY),
+      { id: 'p0', x: midX, y: yEntry, cursor: 'ns-resize' },
     ];
   }
 
   return [];
+}
+
+function hitTestDrawingEdgeOrHandle(
+  px: number,
+  py: number,
+  d: ChartDrawing,
+  conv: CoordConverter,
+  isSelected: boolean
+): HitResult | null {
+  const { timeToX, priceToY } = conv;
+  const endpointRadius = 11;
+
+  if (d.type === 'hsegment' && d.points.length >= 2) {
+    const x0 = timeToX(d.points[0].time);
+    const x1 = timeToX(d.points[1].time);
+    const y = priceToY(d.points[0].price);
+    if (y !== null) {
+      if (x0 !== null && Math.hypot(px - x0, py - y) <= endpointRadius) {
+        return { drawing: d, kind: 'handle', handleId: 'p0', cursor: 'ew-resize' };
+      }
+      if (x1 !== null && Math.hypot(px - x1, py - y) <= endpointRadius) {
+        return { drawing: d, kind: 'handle', handleId: 'p1', cursor: 'ew-resize' };
+      }
+    }
+    return null;
+  }
+
+  if ((d.type === 'trendline' || d.type === 'ray') && d.points.length >= 2) {
+    const x0 = timeToX(d.points[0].time);
+    const y0 = priceToY(d.points[0].price);
+    const x1 = timeToX(d.points[1].time);
+    const y1 = priceToY(d.points[1].price);
+    const cursor =
+      x0 !== null && y0 !== null && x1 !== null && y1 !== null
+        ? getSegmentEndpointCursor(x0, y0, x1, y1)
+        : 'nwse-resize';
+    if (x0 !== null && y0 !== null && Math.hypot(px - x0, py - y0) <= endpointRadius) {
+      return { drawing: d, kind: 'handle', handleId: 'p0', cursor };
+    }
+    if (x1 !== null && y1 !== null && Math.hypot(px - x1, py - y1) <= endpointRadius) {
+      return { drawing: d, kind: 'handle', handleId: 'p1', cursor };
+    }
+    return null;
+  }
+
+  if ((d.type === 'elliott' || d.type === 'polyline') && d.points.length >= 2) {
+    const coords = d.points.map((pt) => ({
+      x: timeToX(pt.time),
+      y: priceToY(pt.price),
+    }));
+    for (let idx = 0; idx < coords.length; idx++) {
+      const c = coords[idx];
+      if (c.x === null || c.y === null) continue;
+      if (Math.hypot(px - c.x, py - c.y) <= endpointRadius) {
+        const neighbor =
+          idx < coords.length - 1 && coords[idx + 1].x !== null && coords[idx + 1].y !== null
+            ? coords[idx + 1]
+            : idx > 0 && coords[idx - 1].x !== null && coords[idx - 1].y !== null
+            ? coords[idx - 1]
+            : null;
+        const cursor =
+          neighbor && neighbor.x !== null && neighbor.y !== null
+            ? getSegmentEndpointCursor(c.x, c.y, neighbor.x, neighbor.y)
+            : 'nwse-resize';
+        return { drawing: d, kind: 'handle', handleId: `p${idx}`, cursor };
+      }
+    }
+    return null;
+  }
+
+  if ((d.type === 'rect' || d.type === 'measure') && d.points.length >= 2) {
+    const x0 = timeToX(d.points[0].time);
+    const y0 = priceToY(d.points[0].price);
+    const x1 = timeToX(d.points[1].time);
+    const y1 = priceToY(d.points[1].price);
+    if (x0 === null || y0 === null || x1 === null || y1 === null) return null;
+    const edgeHit = hitTestBoxEdgeOrCorner(
+      px,
+      py,
+      Math.min(x0, x1),
+      Math.max(x0, x1),
+      Math.min(y0, y1),
+      Math.max(y0, y1)
+    );
+    if (edgeHit) {
+      return {
+        drawing: d,
+        kind: 'handle',
+        handleId: edgeHit.handleId,
+        cursor: edgeHit.cursor,
+      };
+    }
+    return null;
+  }
+
+  if (d.type === 'fib' && d.points.length >= 2) {
+    const x0 = timeToX(d.points[0].time);
+    const y0 = priceToY(d.points[0].price);
+    const x1 = timeToX(d.points[1].time);
+    const y1 = priceToY(d.points[1].price);
+    if (x0 === null || y0 === null || x1 === null || y1 === null) return null;
+    const leftX = Math.min(x0, x1);
+    const rightX = Math.max(Math.max(x0, x1), leftX + 90);
+    const minY = Math.min(y0, y1);
+    const maxY = Math.max(y0, y1);
+    const edgeHit = hitTestBoxEdgeOrCorner(px, py, leftX, rightX, minY, maxY);
+    if (edgeHit) {
+      return {
+        drawing: d,
+        kind: 'handle',
+        handleId: edgeHit.handleId,
+        cursor: edgeHit.cursor,
+      };
+    }
+    return null;
+  }
+
+  if ((d.type === 'long' || d.type === 'short') && d.points.length >= 3) {
+    const x0 = timeToX(d.points[0].time);
+    const yEntry = priceToY(d.points[0].price);
+    const x1 = timeToX(d.points[1].time);
+    const yTp = priceToY(d.points[1].price);
+    const ySl = priceToY(d.points[2].price);
+    if (x0 === null || yEntry === null || x1 === null || yTp === null || ySl === null) return null;
+    const minX = Math.min(x0, x1);
+    const maxX = Math.max(x0, x1);
+    const minY = Math.min(yEntry, yTp, ySl);
+    const maxY = Math.max(yEntry, yTp, ySl);
+    const edgeHit = hitTestBoxEdgeOrCorner(px, py, minX, maxX, minY, maxY);
+    if (edgeHit) {
+      return {
+        drawing: d,
+        kind: 'handle',
+        handleId: edgeHit.handleId,
+        cursor: edgeHit.cursor,
+      };
+    }
+    const midX = (minX + maxX) / 2;
+    if (Math.hypot(px - midX, py - yEntry) <= 9) {
+      return { drawing: d, kind: 'handle', handleId: 'p0', cursor: 'ns-resize' };
+    }
+    return null;
+  }
+
+  if (d.type === 'brush' && d.points.length >= 2 && isSelected) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of d.points) {
+      const x = timeToX(p.time);
+      const y = priceToY(p.price);
+      if (x === null || y === null) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    if (Number.isFinite(minX)) {
+      const edgeHit = hitTestBoxEdgeOrCorner(px, py, minX, maxX, minY, maxY);
+      if (edgeHit) {
+        return {
+          drawing: d,
+          kind: 'handle',
+          handleId: edgeHit.handleId,
+          cursor: edgeHit.cursor,
+        };
+      }
+    }
+  }
+
+  return null;
 }
 
 export function hitTestDrawings(
@@ -248,29 +501,23 @@ export function hitTestDrawings(
   const { timeToX, priceToY, plotW, plotH } = conv;
   if (px < 0 || py < 0 || px > plotW || py > plotH) return null;
 
-  // 1. Always check handles of the currently selected drawing first
+  // 1. Selected drawing's edges/handles always take priority for resizing
   if (selectedDrawingId) {
     const selected = drawings.find((d) => d.id === selectedDrawingId);
     if (selected) {
-      const handles = getDrawingHandles(selected, conv);
-      for (const h of handles) {
-        if (Math.hypot(px - h.x, py - h.y) <= 10) {
-          return {
-            drawing: selected,
-            kind: 'handle',
-            handleId: h.id,
-            cursor: h.cursor,
-          };
-        }
-      }
+      const edgeHit = hitTestDrawingEdgeOrHandle(px, py, selected, conv, true);
+      if (edgeHit) return edgeHit;
     }
   }
 
   const threshold = 9;
 
-  // 2. Hit-test drawing bodies from top-most to bottom-most
+  // 2. Hit-test top-most to bottom-most: edges/endpoints -> resize, interior/body -> move
   for (let i = drawings.length - 1; i >= 0; i--) {
     const d = drawings[i];
+
+    const edgeHit = hitTestDrawingEdgeOrHandle(px, py, d, conv, d.id === selectedDrawingId);
+    if (edgeHit) return edgeHit;
 
     if (d.type === 'hline' && d.points[0]) {
       const y = priceToY(d.points[0].price);
@@ -349,40 +596,22 @@ export function hitTestDrawings(
         const maxX = Math.max(x1, x2);
         const minY = Math.min(y1, y2);
         const maxY = Math.max(y1, y2);
-        if (d.type === 'measure' && distToSegment(px, py, x1, y1, x2, y2) <= threshold) {
-          return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: false };
-        }
-        const onLeftOrRight =
-          (Math.abs(px - minX) <= threshold || Math.abs(px - maxX) <= threshold) &&
-          py >= minY - threshold &&
-          py <= maxY + threshold;
-        const onTopOrBottom =
-          (Math.abs(py - minY) <= threshold || Math.abs(py - maxY) <= threshold) &&
-          px >= minX - threshold &&
-          px <= maxX + threshold;
-        if (onLeftOrRight || onTopOrBottom) {
-          return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: false };
-        }
         if (px >= minX && px <= maxX && py >= minY && py <= maxY) {
           return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: true };
         }
       }
     } else if (d.type === 'fib' && d.points.length >= 2) {
       const x1 = timeToX(d.points[0].time);
+      const y1 = priceToY(d.points[0].price);
       const x2 = timeToX(d.points[1].time);
-      if (x1 !== null && x2 !== null) {
+      const y2 = priceToY(d.points[1].price);
+      if (x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
         const leftX = Math.min(x1, x2);
         const rightX = Math.max(Math.max(x1, x2), leftX + 90);
-        if (px >= leftX - 4 && px <= rightX + 4) {
-          const pStart = d.points[0].price;
-          const pEnd = d.points[1].price;
-          const diff = pEnd - pStart;
-          for (const lvl of FIB_LEVELS) {
-            const y = priceToY(pEnd - diff * lvl);
-            if (y !== null && Math.abs(py - y) <= threshold) {
-              return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: false };
-            }
-          }
+        const minY = Math.min(y1, y2);
+        const maxY = Math.max(y1, y2);
+        if (px >= leftX && px <= rightX && py >= minY && py <= maxY) {
+          return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: true };
         }
       }
     } else if (d.type === 'brush' && d.points.length >= 2) {
@@ -395,6 +624,21 @@ export function hitTestDrawings(
           if (distToSegment(px, py, x1, y1, x2, y2) <= threshold) {
             return { drawing: d, kind: 'body', cursor: 'move' };
           }
+        }
+      }
+    } else if ((d.type === 'long' || d.type === 'short') && d.points.length >= 3) {
+      const x0 = timeToX(d.points[0].time);
+      const yEntry = priceToY(d.points[0].price);
+      const x1 = timeToX(d.points[1].time);
+      const yTp = priceToY(d.points[1].price);
+      const ySl = priceToY(d.points[2].price);
+      if (x0 !== null && yEntry !== null && x1 !== null && yTp !== null && ySl !== null) {
+        const minX = Math.min(x0, x1);
+        const maxX = Math.max(x0, x1);
+        const minY = Math.min(yEntry, yTp, ySl);
+        const maxY = Math.max(yEntry, yTp, ySl);
+        if (px >= minX && px <= maxX && py >= minY && py <= maxY) {
+          return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: true };
         }
       }
     } else if (d.type === 'text' && d.points[0]) {
@@ -518,10 +762,7 @@ export function applyDrawingDrag(
     }
   }
 
-  if (
-    (orig.type === 'trendline' || orig.type === 'ray' || orig.type === 'measure') &&
-    orig.points.length >= 2
-  ) {
+  if ((orig.type === 'trendline' || orig.type === 'ray') && orig.points.length >= 2) {
     const nextPts = [...orig.points];
     if (h === 'p0') {
       const anchor = orig.points[1];
@@ -531,6 +772,42 @@ export function applyDrawingDrag(
       nextPts[1] = shiftKey ? { time: curPoint.time, price: anchor.price } : curPoint;
     }
     return { ...orig, points: nextPts };
+  }
+
+  if (orig.type === 'measure' && orig.points.length >= 2) {
+    const p0 = { ...orig.points[0] };
+    const p1 = { ...orig.points[1] };
+    if (h === 'p0') {
+      return {
+        ...orig,
+        points: [shiftKey ? { time: curPoint.time, price: p1.price } : curPoint, p1],
+      };
+    }
+    if (h === 'p1') {
+      return {
+        ...orig,
+        points: [p0, shiftKey ? { time: curPoint.time, price: p0.price } : curPoint],
+      };
+    }
+    const p0IsLeft = orig.points[0].time <= orig.points[1].time;
+    const p0IsTop = orig.points[0].price >= orig.points[1].price;
+    if (h === 'tl' || h === 'bl' || h === 'l') {
+      if (p0IsLeft) p0.time = curPoint.time;
+      else p1.time = curPoint.time;
+    }
+    if (h === 'tr' || h === 'br' || h === 'r') {
+      if (p0IsLeft) p1.time = curPoint.time;
+      else p0.time = curPoint.time;
+    }
+    if (h === 'tl' || h === 'tr' || h === 't') {
+      if (p0IsTop) p0.price = curPoint.price;
+      else p1.price = curPoint.price;
+    }
+    if (h === 'bl' || h === 'br' || h === 'b') {
+      if (p0IsTop) p1.price = curPoint.price;
+      else p0.price = curPoint.price;
+    }
+    return { ...orig, points: [p0, p1] };
   }
 
   if (orig.type === 'rect' && orig.points.length >= 2) {
@@ -557,28 +834,28 @@ export function applyDrawingDrag(
     const p0 = { ...orig.points[0] };
     const p1 = { ...orig.points[1] };
 
-    if (h === 'p0') {
-      return { ...orig, points: [curPoint, p1] };
+    if (h === 'p0') return { ...orig, points: [curPoint, p1] };
+    if (h === 'p1') return { ...orig, points: [p0, curPoint] };
+
+    const p0IsLeft = orig.points[0].time <= orig.points[1].time;
+    const p0IsTop = orig.points[0].price >= orig.points[1].price;
+    if (h === 'tl' || h === 'bl' || h === 'l') {
+      if (p0IsLeft) p0.time = curPoint.time;
+      else p1.time = curPoint.time;
     }
-    if (h === 'p1') {
-      return { ...orig, points: [p0, curPoint] };
+    if (h === 'tr' || h === 'br' || h === 'r') {
+      if (p0IsLeft) p1.time = curPoint.time;
+      else p0.time = curPoint.time;
     }
-    if (h === 'l') {
-      if (p0.time <= p1.time) {
-        p0.time = curPoint.time;
-      } else {
-        p1.time = curPoint.time;
-      }
-      return { ...orig, points: [p0, p1] };
+    if (h === 'tl' || h === 'tr' || h === 't') {
+      if (p0IsTop) p0.price = curPoint.price;
+      else p1.price = curPoint.price;
     }
-    if (h === 'r') {
-      if (p1.time >= p0.time) {
-        p1.time = curPoint.time;
-      } else {
-        p0.time = curPoint.time;
-      }
-      return { ...orig, points: [p0, p1] };
+    if (h === 'bl' || h === 'br' || h === 'b') {
+      if (p0IsTop) p1.price = curPoint.price;
+      else p0.price = curPoint.price;
     }
+    return { ...orig, points: [p0, p1] };
   }
 
   if (orig.type === 'brush' && orig.points.length >= 2) {
@@ -597,10 +874,10 @@ export function applyDrawingDrag(
     let newMinP = minP;
     let newMaxP = maxP;
 
-    if (h === 'tl' || h === 'bl') newMinL = targetL;
-    if (h === 'tr' || h === 'br') newMaxL = targetL;
-    if (h === 'tl' || h === 'tr') newMaxP = curPoint.price;
-    if (h === 'bl' || h === 'br') newMinP = curPoint.price;
+    if (h === 'tl' || h === 'bl' || h === 'l') newMinL = targetL;
+    if (h === 'tr' || h === 'br' || h === 'r') newMaxL = targetL;
+    if (h === 'tl' || h === 'tr' || h === 't') newMaxP = curPoint.price;
+    if (h === 'bl' || h === 'br' || h === 'b') newMinP = curPoint.price;
 
     const spanL = maxL - minL;
     const spanP = maxP - minP;
@@ -616,6 +893,67 @@ export function applyDrawingDrag(
     });
 
     return { ...orig, points: scaledPoints };
+  }
+
+  if ((orig.type === 'long' || orig.type === 'short') && orig.points.length >= 3) {
+    const pEntry = { ...orig.points[0] };
+    const pTp = { ...orig.points[1] };
+    const pSl = { ...orig.points[2] };
+    const isLong = orig.type === 'long';
+    const entryIsLeft = orig.points[0].time <= orig.points[1].time;
+
+    if (h === 'p0') {
+      if (isLong) {
+        pEntry.price = Math.max(pSl.price, Math.min(pTp.price, curPoint.price));
+      } else {
+        pEntry.price = Math.max(pTp.price, Math.min(pSl.price, curPoint.price));
+      }
+      return { ...orig, points: [pEntry, pTp, pSl] };
+    }
+    if (h === 'p1') {
+      pTp.price = isLong
+        ? Math.max(pEntry.price, curPoint.price)
+        : Math.min(pEntry.price, curPoint.price);
+      return { ...orig, points: [pEntry, pTp, pSl] };
+    }
+    if (h === 'p2') {
+      pSl.price = isLong
+        ? Math.min(pEntry.price, curPoint.price)
+        : Math.max(pEntry.price, curPoint.price);
+      return { ...orig, points: [pEntry, pTp, pSl] };
+    }
+
+    if (h === 'l' || h === 'tl' || h === 'bl') {
+      if (entryIsLeft) {
+        pEntry.time = curPoint.time;
+      } else {
+        pTp.time = curPoint.time;
+        pSl.time = curPoint.time;
+      }
+    }
+    if (h === 'r' || h === 'tr' || h === 'br') {
+      if (entryIsLeft) {
+        pTp.time = curPoint.time;
+        pSl.time = curPoint.time;
+      } else {
+        pEntry.time = curPoint.time;
+      }
+    }
+    if (h === 't' || h === 'tl' || h === 'tr') {
+      if (isLong) {
+        pTp.price = Math.max(pEntry.price, curPoint.price);
+      } else {
+        pSl.price = Math.max(pEntry.price, curPoint.price);
+      }
+    }
+    if (h === 'b' || h === 'bl' || h === 'br') {
+      if (isLong) {
+        pSl.price = Math.min(pEntry.price, curPoint.price);
+      } else {
+        pTp.price = Math.min(pEntry.price, curPoint.price);
+      }
+    }
+    return { ...orig, points: [pEntry, pTp, pSl] };
   }
 
   return orig;
@@ -943,7 +1281,7 @@ export function renderChartDrawing(
     }
     ctx.stroke();
 
-    if (isSelected) {
+    if (isSelected || isHovered) {
       const xs = pts.map((p) => p.x);
       const ys = pts.map((p) => p.y);
       const minX = Math.min(...xs);
@@ -955,6 +1293,104 @@ export function renderChartDrawing(
       ctx.lineWidth = 1;
       ctx.strokeStyle = isLightTheme ? 'rgba(15, 23, 42, 0.45)' : 'rgba(255, 255, 255, 0.45)';
       ctx.strokeRect(minX, minY, Math.max(1, maxX - minX), Math.max(1, maxY - minY));
+      ctx.restore();
+    }
+  } else if ((item.type === 'long' || item.type === 'short') && item.points.length >= 3) {
+    const x0 = timeToX(item.points[0].time);
+    const yEntry = priceToY(item.points[0].price);
+    const x1 = timeToX(item.points[1].time);
+    const yTp = priceToY(item.points[1].price);
+    const ySl = priceToY(item.points[2].price);
+
+    if (x0 !== null && yEntry !== null && x1 !== null && yTp !== null && ySl !== null) {
+      const leftX = Math.min(x0, x1);
+      const rightX = Math.max(x0, x1);
+      const boxW = Math.max(8, rightX - leftX);
+      const isLong = item.type === 'long';
+
+      const entryPrice = item.points[0].price;
+      const tpPrice = item.points[1].price;
+      const slPrice = item.points[2].price;
+
+      const profitColor = '#26A69A';
+      const lossColor = '#EF5350';
+
+      // Profit zone (Entry <-> Target)
+      const tpTopY = Math.min(yEntry, yTp);
+      const tpH = Math.abs(yTp - yEntry);
+      ctx.fillStyle = hexToRgba(profitColor, isPreview ? 0.14 : isSelected ? 0.25 : 0.18);
+      ctx.fillRect(leftX, tpTopY, boxW, tpH);
+      ctx.strokeStyle = hexToRgba(profitColor, isSelected ? 0.95 : 0.72);
+      ctx.lineWidth = isSelected ? 1.4 : 1;
+      ctx.strokeRect(leftX, tpTopY, boxW, tpH);
+
+      // Loss zone (Entry <-> Stop)
+      const slTopY = Math.min(yEntry, ySl);
+      const slH = Math.abs(ySl - yEntry);
+      ctx.fillStyle = hexToRgba(lossColor, isPreview ? 0.14 : isSelected ? 0.25 : 0.18);
+      ctx.fillRect(leftX, slTopY, boxW, slH);
+      ctx.strokeStyle = hexToRgba(lossColor, isSelected ? 0.95 : 0.72);
+      ctx.lineWidth = isSelected ? 1.4 : 1;
+      ctx.strokeRect(leftX, slTopY, boxW, slH);
+
+      // Crisp Entry Baseline
+      ctx.save();
+      ctx.setLineDash([]);
+      ctx.strokeStyle = isLightTheme ? '#0F172A' : '#E2E8F0';
+      ctx.lineWidth = isSelected ? 2 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(leftX, yEntry);
+      ctx.lineTo(rightX, yEntry);
+      ctx.stroke();
+
+      const pipCfg = getPipConfig(assetClass, symbol, entryPrice);
+      const rewardDiff = Math.abs(tpPrice - entryPrice);
+      const riskDiff = Math.abs(entryPrice - slPrice);
+      const rrRatio = riskDiff > 1e-12 ? rewardDiff / riskDiff : 0;
+
+      const tpPct = entryPrice > 0 ? (rewardDiff / entryPrice) * 100 : 0;
+      const slPct = entryPrice > 0 ? (riskDiff / entryPrice) * 100 : 0;
+      const tpPips = rewardDiff / pipCfg.pipSize;
+      const slPips = riskDiff / pipCfg.pipSize;
+
+      const tpText = `TP ${formatMarketPrice(tpPrice, assetClass, symbol)} (+${tpPips.toFixed(pipCfg.decimals)} ${pipCfg.unit}, +${tpPct.toFixed(2)}%)`;
+      const slText = `SL ${formatMarketPrice(slPrice, assetClass, symbol)} (-${slPips.toFixed(pipCfg.decimals)} ${pipCfg.unit}, -${slPct.toFixed(2)}%)`;
+      const midText = `${isLong ? 'Long' : 'Short'} · R:R ${rrRatio.toFixed(2)}`;
+
+      ctx.font = '600 10px JetBrains Mono, monospace';
+      const drawBadge = (text: string, centerY: number, bg: string, fg: string, borderCol?: string) => {
+        const tw = ctx.measureText(text).width + 12;
+        const bh = 16;
+        const bx = Math.max(4, Math.min(leftX + (boxW - tw) / 2, plotW - tw - 4));
+        const by = Math.max(4, Math.min(centerY - bh / 2, plotH - bh - 4));
+        ctx.fillStyle = bg;
+        ctx.fillRect(bx, by, tw, bh);
+        if (borderCol) {
+          ctx.strokeStyle = borderCol;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(bx, by, tw, bh);
+        }
+        ctx.fillStyle = fg;
+        ctx.fillText(text, bx + 6, by + 11.5);
+      };
+
+      if (boxW >= 42 && !isPreview && isHovered) {
+        if (tpH >= 18) {
+          const tpLabelY = isLong ? yTp + 12 : yTp - 12;
+          drawBadge(tpText, tpLabelY, profitColor, '#FFFFFF');
+        }
+        if (slH >= 18) {
+          const slLabelY = isLong ? ySl - 12 : ySl + 12;
+          drawBadge(slText, slLabelY, lossColor, '#FFFFFF');
+        }
+        drawBadge(
+          midText,
+          yEntry,
+          isLightTheme ? 'rgba(255, 255, 255, 0.96)' : 'rgba(15, 19, 26, 0.94)',
+          isLightTheme ? '#0F172A' : '#F8FAFC',
+          isSelected ? (isLightTheme ? '#0F172A' : '#FFFFFF') : isLightTheme ? '#CBD5E1' : '#334155'
+        );
+      }
       ctx.restore();
     }
   } else if (item.type === 'text' && pts.length >= 1 && item.text) {

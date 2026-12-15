@@ -31,6 +31,7 @@ import {
   Maximize2,
   Palette,
   Pin,
+  RefreshCw,
   RotateCcw,
   Settings,
   Trash2,
@@ -116,6 +117,7 @@ interface TradingChartProps {
   onClearPriceLevels?: () => void;
   onDeleteDrawingById?: (drawingId: string) => void;
   onOpenSettings?: () => void;
+  onRefresh?: () => void;
   onRequestSilentRefresh?: () => void;
   focusDrawingRequest?: { id: string; nonce: number } | null;
   focusTimeRequest?: { time: number; nonce: number } | null;
@@ -340,6 +342,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   onClearPriceLevels,
   onDeleteDrawingById,
   onOpenSettings,
+  onRefresh,
   onRequestSilentRefresh,
   focusDrawingRequest,
   focusTimeRequest,
@@ -581,6 +584,41 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     };
   }, [timeToX, timeToLogical, logicalToTime]);
 
+  const buildPositionPoints = useCallback(
+    (entryPoint: DrawingPoint, logical: number | null, side: 'long' | 'short'): DrawingPoint[] => {
+      const series = mainSeriesRef.current;
+      const el = containerRef.current;
+      let visibleSpan = Math.max(entryPoint.price * 0.015, 1e-5);
+      if (series && el) {
+        const topP = series.coordinateToPrice(Math.max(12, el.clientHeight * 0.14));
+        const botP = series.coordinateToPrice(Math.max(40, el.clientHeight * 0.78));
+        if (topP !== null && botP !== null && Number.isFinite(topP) && Number.isFinite(botP)) {
+          const diff = Math.abs(Number(topP) - Number(botP));
+          if (diff > 0) visibleSpan = diff;
+        }
+      }
+      const tpDelta = visibleSpan * 0.16;
+      const slDelta = visibleSpan * 0.08;
+      const baseLogical = logical ?? timeToLogical(entryPoint.time) ?? 0;
+      const endTime =
+        logicalToTime(baseLogical + 22) ?? entryPoint.time + INTERVAL_SECONDS[interval] * 22;
+
+      if (side === 'long') {
+        return [
+          entryPoint,
+          { time: endTime, price: entryPoint.price + tpDelta },
+          { time: endTime, price: Math.max(1e-6, entryPoint.price - slDelta) },
+        ];
+      }
+      return [
+        entryPoint,
+        { time: endTime, price: Math.max(1e-6, entryPoint.price - tpDelta) },
+        { time: endTime, price: entryPoint.price + slDelta },
+      ];
+    },
+    [interval, logicalToTime, timeToLogical]
+  );
+
   // Sync TradingView-style right price-axis countdown tag position
   const syncPriceTagCoordinate = useCallback(() => {
     const series = mainSeriesRef.current;
@@ -654,7 +692,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const effective = activeEdit && activeEdit.id === d.id ? activeEdit : d;
       renderChartDrawing(ctx, effective, conv, assetClass, symbol, {
         isSelected: effective.id === selectedDrawingId,
-        isHovered: effective.id === hoveredId && effective.id !== selectedDrawingId,
+        isHovered: effective.id === hoveredId || (activeEdit !== null && activeEdit.id === effective.id),
         isPreview: false,
         isLightTheme,
       });
@@ -685,6 +723,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         renderChartDrawing(
           ctx,
           { type: activeTool, points: [hoverPoint], color: drawingColor },
+          conv,
+          assetClass,
+          symbol,
+          { isSelected: false, isHovered: false, isPreview: true, isLightTheme }
+        );
+      } else if (activeTool === 'long' || activeTool === 'short') {
+        renderChartDrawing(
+          ctx,
+          {
+            type: activeTool,
+            points: buildPositionPoints(hoverPoint, null, activeTool),
+            color: activeTool === 'long' ? '#26A69A' : '#EF5350',
+          },
           conv,
           assetClass,
           symbol,
@@ -786,6 +837,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     candles,
     isHistoricalJump,
     focusTimeRequest,
+    buildPositionPoints,
   ]);
 
   const renderOverlayRef = useRef(renderOverlay);
@@ -2268,13 +2320,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         requestAnimationFrame(() => renderOverlayRef.current());
       };
 
-      const finishDrag = () => {
+      const finishDrag = (ev: PointerEvent) => {
         window.removeEventListener('pointermove', onWindowMove);
         window.removeEventListener('pointerup', finishDrag);
         window.removeEventListener('pointercancel', finishDrag);
 
         document.body.style.cursor = '';
-        setChartCursor('');
 
         chartRef.current?.applyOptions({
           handleScroll: {
@@ -2294,6 +2345,32 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         } else {
           activeEditDrawingRef.current = null;
         }
+
+        const el = containerRef.current;
+        const conv = getCoordConverter();
+        if (el && conv) {
+          const rect = el.getBoundingClientRect();
+          const px = ev.clientX - rect.left;
+          const py = ev.clientY - rect.top;
+          const effectiveDrawings =
+            active?.hasMoved && finalDrawing
+              ? drawingsRef.current.map((d) => (d.id === finalDrawing.id ? finalDrawing : d))
+              : drawingsRef.current;
+          const ctx = overlayCanvasRef.current?.getContext('2d') ?? null;
+          const nextHit = hitTestDrawings(
+            px,
+            py,
+            effectiveDrawings,
+            selectedDrawingIdRef.current,
+            conv,
+            ctx
+          );
+          hoveredDrawingIdRef.current = nextHit ? nextHit.drawing.id : null;
+          setChartCursor(nextHit ? nextHit.cursor : '');
+        } else {
+          setChartCursor('');
+        }
+
         requestAnimationFrame(() => renderOverlayRef.current());
       };
 
@@ -2332,41 +2409,31 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       return;
     }
 
-    // Grabbing any edit handle or non-interior body starts instant resize/extend/move
-    if (
-      hit.kind === 'handle' ||
-      hit.drawing.id === selectedDrawingIdRef.current ||
-      !hit.isInteriorArea
-    ) {
-      const chartPt = clientToChartPoint(e.clientX, e.clientY);
-      if (!chartPt) return;
+    // Edge/endpoint hits resize immediately; body hits over the drawing move it
+    const chartPt = clientToChartPoint(e.clientX, e.clientY);
+    if (!chartPt) return;
 
-      e.stopPropagation();
-      e.preventDefault();
-      pointerDownPosRef.current = null;
+    e.stopPropagation();
+    e.preventDefault();
+    pointerDownPosRef.current = null;
 
-      if (hit.drawing.id !== selectedDrawingIdRef.current) {
-        onSelectDrawingRef.current(hit.drawing.id);
-      }
-
-      beginDragSession(
-        {
-          drawingId: hit.drawing.id,
-          mode: hit.kind === 'handle' ? 'handle' : 'move',
-          handleId: hit.handleId,
-          originalDrawing: cloneDrawing(hit.drawing),
-          startPoint: chartPt.point,
-          startLogical: chartPt.logical,
-          startPx: { x, y },
-          hasMoved: false,
-        },
-        hit.kind === 'handle' ? hit.cursor : 'grabbing'
-      );
-      return;
+    if (hit.drawing.id !== selectedDrawingIdRef.current) {
+      onSelectDrawingRef.current(hit.drawing.id);
     }
 
-    // Unselected rectangle interior: allow chart panning if dragged, or select on clean click
-    pointerDownPosRef.current = { x, y, candidateDrawingId: hit.drawing.id };
+    beginDragSession(
+      {
+        drawingId: hit.drawing.id,
+        mode: hit.kind === 'handle' ? 'handle' : 'move',
+        handleId: hit.handleId,
+        originalDrawing: cloneDrawing(hit.drawing),
+        startPoint: chartPt.point,
+        startLogical: chartPt.logical,
+        startPx: { x, y },
+        hasMoved: false,
+      },
+      hit.kind === 'handle' ? hit.cursor : 'grabbing'
+    );
   };
 
   const handleViewportPointerMoveCapture = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2404,7 +2471,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       requestAnimationFrame(() => renderOverlayRef.current());
     }
 
-    if (hit && (hit.kind === 'handle' || !hit.isInteriorArea || hit.drawing.id === selectedDrawingIdRef.current)) {
+    if (hit) {
       setChartCursor(hit.cursor);
     } else {
       setChartCursor('');
@@ -2540,6 +2607,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       return;
     }
 
+    if (activeTool === 'long' || activeTool === 'short') {
+      onAddDrawing({
+        id: `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        symbol,
+        type: activeTool,
+        points: buildPositionPoints(hit.point, hit.logical, activeTool),
+        color: activeTool === 'long' ? '#26A69A' : '#EF5350',
+        createdAt: Date.now(),
+      });
+      onSelectTool('cursor');
+      return;
+    }
+
     if (activeTool === 'text') {
       setPendingText({ x: hit.x, y: hit.y, point: hit.point, value: '' });
       return;
@@ -2650,6 +2730,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       activeTool !== 'cursor' &&
       activeTool !== 'hline' &&
       activeTool !== 'vline' &&
+      activeTool !== 'long' &&
+      activeTool !== 'short' &&
       activeTool !== 'text' &&
       activeTool !== 'elliott' &&
       activeTool !== 'polyline' &&
@@ -2972,6 +3054,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               ? 'Release or click point B to finish · Esc to cancel'
               : activeTool === 'hline' || activeTool === 'vline' || activeTool === 'text'
               ? 'Click chart to place · Esc for Cursor'
+              : activeTool === 'long' || activeTool === 'short'
+              ? 'Click chart to place position · Esc for Cursor'
               : activeTool === 'hsegment'
               ? 'Drag or click A → B for horizontal segment · Esc for Cursor'
               : activeTool === 'measure'
@@ -3009,186 +3093,190 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             {getDrawingTypeLabel(selectedDrawing.type)}
           </span>
 
-          <div className={`h-3.5 w-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`} />
-
-          {/* Color Palette Trigger + Popover */}
-          <div ref={editPaletteRef} className="relative">
-            <button
-              type="button"
-              onClick={() => setEditPaletteOpen((v) => !v)}
-              aria-haspopup="menu"
-              aria-expanded={editPaletteOpen}
-              title="Drawing Color Palette"
-              aria-label="Drawing Color Palette"
-              className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 transition-colors ${
-                editPaletteOpen
-                  ? isLightTheme
-                    ? 'bg-teal-50 text-teal-700'
-                    : 'bg-[#1E222D] text-teal-300'
-                  : isLightTheme
-                  ? 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                  : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
-              }`}
-            >
-              <Palette className="h-3.5 w-3.5" />
-              <span
-                className={`h-3 w-3 rounded-sm border ${
-                  isLightTheme ? 'border-slate-300' : 'border-white/25'
-                }`}
-                style={{ backgroundColor: selectedDrawing.color }}
-              />
-            </button>
-
-            {editPaletteOpen && (
-              <div
-                role="menu"
-                aria-label="Drawing Color Palette"
-                className={`absolute top-full left-0 z-40 mt-1.5 w-52 rounded-lg border p-2 shadow-2xl backdrop-blur-sm ${
-                  isLightTheme
-                    ? 'border-slate-200 bg-white text-slate-800'
-                    : 'border-[#2A2E39] bg-[#131722] text-slate-100'
-                }`}
-              >
-                <div
-                  className={`mb-2 flex items-center justify-between px-0.5 text-[10px] font-semibold uppercase tracking-wider ${
-                    isLightTheme ? 'text-slate-400' : 'text-slate-500'
-                  }`}
-                >
-                  <span>Color Palette</span>
-                  <span className="font-mono">{selectedDrawing.color.toUpperCase()}</span>
-                </div>
-                <div className="grid grid-cols-5 gap-2">
-                  {EDIT_PALETTE_COLORS.map((c) => {
-                    const selected =
-                      selectedDrawing.color.toUpperCase() === c.hex.toUpperCase();
-                    const lightSwatch = getColorLuminance(c.hex) > 0.68;
-                    return (
-                      <button
-                        key={c.hex}
-                        type="button"
-                        onClick={() => {
-                          onUpdateDrawing({ ...selectedDrawing, color: c.hex });
-                          setEditPaletteOpen(false);
-                        }}
-                        title={c.name}
-                        aria-label={`Select ${c.name} color`}
-                        className={`flex h-7 w-7 items-center justify-center rounded-md border transition-transform hover:scale-105 ${
-                          selected
-                            ? 'ring-2 ring-teal-500 ring-offset-1 ' +
-                              (isLightTheme ? 'ring-offset-white' : 'ring-offset-[#131722]')
-                            : isLightTheme
-                            ? 'border-slate-300'
-                            : 'border-white/20'
-                        }`}
-                        style={{ backgroundColor: c.hex }}
-                      >
-                        {selected && (
-                          <Check
-                            className={`h-3.5 w-3.5 ${
-                              lightSwatch ? 'text-slate-900' : 'text-white'
-                            }`}
-                          />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div
-                  className={`mt-2.5 flex items-center justify-between border-t pt-2 text-[11px] ${
-                    isLightTheme
-                      ? 'border-slate-200 text-slate-600'
-                      : 'border-[#2A2E39] text-slate-300'
-                  }`}
-                >
-                  <span>Custom color</span>
-                  <label
-                    className={`flex cursor-pointer items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                      isLightTheme
-                        ? 'border-slate-200 bg-slate-50 hover:border-slate-300'
-                        : 'border-[#2A2E39] bg-[#0B0E14] hover:border-slate-500'
-                    }`}
-                  >
-                    <input
-                      type="color"
-                      value={
-                        /^#[0-9A-Fa-f]{6}$/.test(selectedDrawing.color)
-                          ? selectedDrawing.color
-                          : '#26A69A'
-                      }
-                      onChange={(e) =>
-                        onUpdateDrawing({
-                          ...selectedDrawing,
-                          color: e.target.value.toUpperCase(),
-                        })
-                      }
-                      aria-label="Custom drawing color"
-                      className="h-4 w-5 cursor-pointer border-0 bg-transparent p-0"
-                    />
-                    <span>Pick</span>
-                  </label>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {selectedDrawing.type !== 'text' && selectedDrawing.type !== 'measure' && (
+          {selectedDrawing.type !== 'long' && selectedDrawing.type !== 'short' && (
             <>
               <div className={`h-3.5 w-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`} />
 
-              {/* Stroke Width */}
-              <div className="flex items-center gap-0.5">
-                {[1.25, 2, 3].map((w, idx) => {
-                  const widthVal = selectedDrawing.lineWidth ?? 1.75;
-                  const isMatch =
-                    idx === 0
-                      ? widthVal <= 1.5
-                      : idx === 1
-                      ? widthVal > 1.5 && widthVal <= 2.4
-                      : widthVal > 2.4;
-                  return (
-                    <button
-                      key={w}
-                      type="button"
-                      onClick={() => onUpdateDrawing({ ...selectedDrawing, lineWidth: w })}
-                      title={`Thickness ${idx + 1}px`}
-                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
-                        isMatch
-                          ? isLightTheme
-                            ? 'bg-slate-200 text-slate-900'
-                            : 'bg-[#2A2E39] text-white'
-                          : isLightTheme
-                          ? 'text-slate-500 hover:text-slate-900'
-                          : 'text-slate-400 hover:text-slate-200'
+              {/* Color Palette Trigger + Popover */}
+              <div ref={editPaletteRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setEditPaletteOpen((v) => !v)}
+                  aria-haspopup="menu"
+                  aria-expanded={editPaletteOpen}
+                  title="Drawing Color Palette"
+                  aria-label="Drawing Color Palette"
+                  className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 transition-colors ${
+                    editPaletteOpen
+                      ? isLightTheme
+                        ? 'bg-teal-50 text-teal-700'
+                        : 'bg-[#1E222D] text-teal-300'
+                      : isLightTheme
+                      ? 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      : 'text-slate-300 hover:bg-[#1E222D] hover:text-white'
+                  }`}
+                >
+                  <Palette className="h-3.5 w-3.5" />
+                  <span
+                    className={`h-3 w-3 rounded-sm border ${
+                      isLightTheme ? 'border-slate-300' : 'border-white/25'
+                    }`}
+                    style={{ backgroundColor: selectedDrawing.color }}
+                  />
+                </button>
+
+                {editPaletteOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Drawing Color Palette"
+                    className={`absolute top-full left-0 z-40 mt-1.5 w-52 rounded-lg border p-2 shadow-2xl backdrop-blur-sm ${
+                      isLightTheme
+                        ? 'border-slate-200 bg-white text-slate-800'
+                        : 'border-[#2A2E39] bg-[#131722] text-slate-100'
+                    }`}
+                  >
+                    <div
+                      className={`mb-2 flex items-center justify-between px-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                        isLightTheme ? 'text-slate-400' : 'text-slate-500'
                       }`}
                     >
-                      {idx + 1}px
-                    </button>
-                  );
-                })}
+                      <span>Color Palette</span>
+                      <span className="font-mono">{selectedDrawing.color.toUpperCase()}</span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-2">
+                      {EDIT_PALETTE_COLORS.map((c) => {
+                        const selected =
+                          selectedDrawing.color.toUpperCase() === c.hex.toUpperCase();
+                        const lightSwatch = getColorLuminance(c.hex) > 0.68;
+                        return (
+                          <button
+                            key={c.hex}
+                            type="button"
+                            onClick={() => {
+                              onUpdateDrawing({ ...selectedDrawing, color: c.hex });
+                              setEditPaletteOpen(false);
+                            }}
+                            title={c.name}
+                            aria-label={`Select ${c.name} color`}
+                            className={`flex h-7 w-7 items-center justify-center rounded-md border transition-transform hover:scale-105 ${
+                              selected
+                                ? 'ring-2 ring-teal-500 ring-offset-1 ' +
+                                  (isLightTheme ? 'ring-offset-white' : 'ring-offset-[#131722]')
+                                : isLightTheme
+                                ? 'border-slate-300'
+                                : 'border-white/20'
+                            }`}
+                            style={{ backgroundColor: c.hex }}
+                          >
+                            {selected && (
+                              <Check
+                                className={`h-3.5 w-3.5 ${
+                                  lightSwatch ? 'text-slate-900' : 'text-white'
+                                }`}
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div
+                      className={`mt-2.5 flex items-center justify-between border-t pt-2 text-[11px] ${
+                        isLightTheme
+                          ? 'border-slate-200 text-slate-600'
+                          : 'border-[#2A2E39] text-slate-300'
+                      }`}
+                    >
+                      <span>Custom color</span>
+                      <label
+                        className={`flex cursor-pointer items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                          isLightTheme
+                            ? 'border-slate-200 bg-slate-50 hover:border-slate-300'
+                            : 'border-[#2A2E39] bg-[#0B0E14] hover:border-slate-500'
+                        }`}
+                      >
+                        <input
+                          type="color"
+                          value={
+                            /^#[0-9A-Fa-f]{6}$/.test(selectedDrawing.color)
+                              ? selectedDrawing.color
+                              : '#26A69A'
+                          }
+                          onChange={(e) =>
+                            onUpdateDrawing({
+                              ...selectedDrawing,
+                              color: e.target.value.toUpperCase(),
+                            })
+                          }
+                          aria-label="Custom drawing color"
+                          className="h-4 w-5 cursor-pointer border-0 bg-transparent p-0"
+                        />
+                        <span>Pick</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* Line Style Toggle */}
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateDrawing({
-                    ...selectedDrawing,
-                    lineStyle: selectedDrawing.lineStyle === 'dashed' ? 'solid' : 'dashed',
-                  })
-                }
-                className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
-                  selectedDrawing.lineStyle === 'dashed'
-                    ? isLightTheme
-                      ? 'bg-teal-50 text-teal-700'
-                      : 'bg-[#2A2E39] text-teal-300'
-                    : isLightTheme
-                    ? 'text-slate-500 hover:text-slate-900'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-                title="Toggle Solid / Dashed line"
-              >
-                {selectedDrawing.lineStyle === 'dashed' ? 'Dashed' : 'Solid'}
-              </button>
+              {selectedDrawing.type !== 'text' && selectedDrawing.type !== 'measure' && (
+                <>
+                  <div className={`h-3.5 w-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`} />
+
+                  {/* Stroke Width */}
+                  <div className="flex items-center gap-0.5">
+                    {[1.25, 2, 3].map((w, idx) => {
+                      const widthVal = selectedDrawing.lineWidth ?? 1.75;
+                      const isMatch =
+                        idx === 0
+                          ? widthVal <= 1.5
+                          : idx === 1
+                          ? widthVal > 1.5 && widthVal <= 2.4
+                          : widthVal > 2.4;
+                      return (
+                        <button
+                          key={w}
+                          type="button"
+                          onClick={() => onUpdateDrawing({ ...selectedDrawing, lineWidth: w })}
+                          title={`Thickness ${idx + 1}px`}
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                            isMatch
+                              ? isLightTheme
+                                ? 'bg-slate-200 text-slate-900'
+                                : 'bg-[#2A2E39] text-white'
+                              : isLightTheme
+                              ? 'text-slate-500 hover:text-slate-900'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {idx + 1}px
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Line Style Toggle */}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateDrawing({
+                        ...selectedDrawing,
+                        lineStyle: selectedDrawing.lineStyle === 'dashed' ? 'solid' : 'dashed',
+                      })
+                    }
+                    className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                      selectedDrawing.lineStyle === 'dashed'
+                        ? isLightTheme
+                          ? 'bg-teal-50 text-teal-700'
+                          : 'bg-[#2A2E39] text-teal-300'
+                        : isLightTheme
+                        ? 'text-slate-500 hover:text-slate-900'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                    title="Toggle Solid / Dashed line"
+                  >
+                    {selectedDrawing.lineStyle === 'dashed' ? 'Dashed' : 'Solid'}
+                  </button>
+                </>
+              )}
             </>
           )}
 
@@ -3900,27 +3988,47 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             <span>Reset Price Scale</span>
           </button>
 
-          {onOpenSettings && (
+          {(onRefresh || onOpenSettings) && (
             <>
               <div
                 className={`my-1 h-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`}
               />
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setContextMenu(null);
-                  onOpenSettings();
-                }}
-                className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
-                  isLightTheme
-                    ? 'text-slate-700 hover:bg-slate-100'
-                    : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
-                }`}
-              >
-                <Settings className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                <span>Chart Settings...</span>
-              </button>
+              {onRefresh && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onRefresh();
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                    isLightTheme
+                      ? 'text-slate-700 hover:bg-slate-100'
+                      : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+                  }`}
+                >
+                  <RefreshCw className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                  <span>Refresh Chart</span>
+                </button>
+              )}
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onOpenSettings();
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                    isLightTheme
+                      ? 'text-slate-700 hover:bg-slate-100'
+                      : 'text-slate-200 hover:bg-[#1E222D] hover:text-white'
+                  }`}
+                >
+                  <Settings className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                  <span>Chart Settings...</span>
+                </button>
+              )}
             </>
           )}
         </div>
