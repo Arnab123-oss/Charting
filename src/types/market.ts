@@ -105,6 +105,8 @@ export type DrawingToolId =
   | 'measure'
   | 'fib'
   | 'rect'
+  | 'rotated_rect'
+  | 'circle'
   | 'brush'
   | 'text';
 

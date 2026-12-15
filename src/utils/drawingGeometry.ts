@@ -1,4 +1,4 @@
-import { AssetClass, ChartDrawing, DrawingPoint } from '../types/market';
+import { AssetClass, ChartDrawing, DrawingPoint, OhlcvCandle } from '../types/market';
 import { formatDurationCompact, formatMarketPrice, getPipConfig } from './indicators';
 
 export const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
@@ -27,6 +27,8 @@ export interface CoordConverter {
   priceToY: (price: number) => number | null;
   timeToLogical: (timeSec: number) => number | null;
   logicalToTime: (logical: number) => number | null;
+  xToTime?: (x: number) => number | null;
+  yToPrice?: (y: number) => number | null;
   plotW: number;
   plotH: number;
 }
@@ -90,11 +92,98 @@ export function getDrawingTypeLabel(type: ChartDrawing['type']): string {
       return 'Fibonacci';
     case 'rect':
       return 'Rectangle';
+    case 'rotated_rect':
+      return 'Rotated Rectangle';
+    case 'circle':
+      return 'Circle';
     case 'brush':
       return 'Brush';
     case 'text':
       return 'Text Note';
   }
+}
+
+interface ScreenPt {
+  x: number;
+  y: number;
+}
+
+interface RotatedRectScreen {
+  q0: ScreenPt;
+  q1: ScreenPt;
+  q2: ScreenPt;
+  q3: ScreenPt;
+  ux: number;
+  uy: number;
+  nx: number;
+  ny: number;
+  len: number;
+  height: number;
+}
+
+function getRotatedRectScreen(
+  points: DrawingPoint[],
+  conv: CoordConverter
+): RotatedRectScreen | null {
+  if (points.length < 3) return null;
+  const x0 = conv.timeToX(points[0].time);
+  const y0 = conv.priceToY(points[0].price);
+  const x1 = conv.timeToX(points[1].time);
+  const y1 = conv.priceToY(points[1].price);
+  const x2 = conv.timeToX(points[2].time);
+  const y2 = conv.priceToY(points[2].price);
+  if (x0 === null || y0 === null || x1 === null || y1 === null || x2 === null || y2 === null) {
+    return null;
+  }
+
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len = Math.hypot(dx, dy);
+  const ux = len > 1e-4 ? dx / len : 1;
+  const uy = len > 1e-4 ? dy / len : 0;
+  const nx = -uy;
+  const ny = ux;
+  const height = (x2 - x0) * nx + (y2 - y0) * ny;
+
+  return {
+    q0: { x: x0, y: y0 },
+    q1: { x: x1, y: y1 },
+    q2: { x: x1 + nx * height, y: y1 + ny * height },
+    q3: { x: x0 + nx * height, y: y0 + ny * height },
+    ux,
+    uy,
+    nx,
+    ny,
+    len,
+    height,
+  };
+}
+
+function pointInQuad(px: number, py: number, quad: [ScreenPt, ScreenPt, ScreenPt, ScreenPt]): boolean {
+  let inside = false;
+  for (let i = 0, j = quad.length - 1; i < quad.length; j = i++) {
+    const xi = quad[i].x;
+    const yi = quad[i].y;
+    const xj = quad[j].x;
+    const yj = quad[j].y;
+    const intersect =
+      yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function getCircleScreen(
+  points: DrawingPoint[],
+  conv: CoordConverter
+): { cx: number; cy: number; rx: number; ry: number; r: number } | null {
+  if (points.length < 2) return null;
+  const cx = conv.timeToX(points[0].time);
+  const cy = conv.priceToY(points[0].price);
+  const rx = conv.timeToX(points[1].time);
+  const ry = conv.priceToY(points[1].price);
+  if (cx === null || cy === null || rx === null || ry === null) return null;
+  return { cx, cy, rx, ry, r: Math.max(4, Math.hypot(rx - cx, ry - cy)) };
 }
 
 export function getTextBoxDimensions(
@@ -315,6 +404,42 @@ export function getDrawingHandles(
     ];
   }
 
+  if (drawing.type === 'rotated_rect' && drawing.points.length >= 3) {
+    const rr = getRotatedRectScreen(drawing.points, conv);
+    if (!rr) return [];
+    const { q0, q1, q2, q3, ux, uy, nx, ny } = rr;
+    const uCursor = getSegmentEndpointCursor(0, 0, ux, uy);
+    const nCursor = getSegmentEndpointCursor(0, 0, nx, ny);
+    const handles: DrawingHandle[] = [
+      { id: 'p0', x: q0.x, y: q0.y, cursor: getSegmentEndpointCursor(q0.x, q0.y, q2.x, q2.y) },
+      { id: 'p1', x: q1.x, y: q1.y, cursor: getSegmentEndpointCursor(q1.x, q1.y, q3.x, q3.y) },
+      { id: 'br', x: q2.x, y: q2.y, cursor: getSegmentEndpointCursor(q2.x, q2.y, q0.x, q0.y) },
+      { id: 'bl', x: q3.x, y: q3.y, cursor: getSegmentEndpointCursor(q3.x, q3.y, q1.x, q1.y) },
+    ];
+    if (Math.hypot(q1.x - q0.x, q1.y - q0.y) >= 24) {
+      handles.push({ id: 't', x: (q0.x + q1.x) / 2, y: (q0.y + q1.y) / 2, cursor: nCursor });
+      handles.push({ id: 'b', x: (q3.x + q2.x) / 2, y: (q3.y + q2.y) / 2, cursor: nCursor });
+    }
+    if (Math.hypot(q3.x - q0.x, q3.y - q0.y) >= 24) {
+      handles.push({ id: 'l', x: (q0.x + q3.x) / 2, y: (q0.y + q3.y) / 2, cursor: uCursor });
+      handles.push({ id: 'r', x: (q1.x + q2.x) / 2, y: (q1.y + q2.y) / 2, cursor: uCursor });
+    }
+    return handles;
+  }
+
+  if (drawing.type === 'circle' && drawing.points.length >= 2) {
+    const c = getCircleScreen(drawing.points, conv);
+    if (!c) return [];
+    const { cx, cy, rx, ry, r } = c;
+    return [
+      { id: 'p1', x: rx, y: ry, cursor: getSegmentEndpointCursor(cx, cy, rx, ry) },
+      { id: 't', x: cx, y: cy - r, cursor: 'ns-resize' },
+      { id: 'r', x: cx + r, y: cy, cursor: 'ew-resize' },
+      { id: 'b', x: cx, y: cy + r, cursor: 'ns-resize' },
+      { id: 'l', x: cx - r, y: cy, cursor: 'ew-resize' },
+    ];
+  }
+
   return [];
 }
 
@@ -456,6 +581,74 @@ function hitTestDrawingEdgeOrHandle(
     const midX = (minX + maxX) / 2;
     if (Math.hypot(px - midX, py - yEntry) <= 9) {
       return { drawing: d, kind: 'handle', handleId: 'p0', cursor: 'ns-resize' };
+    }
+    return null;
+  }
+
+  if (d.type === 'rotated_rect' && d.points.length >= 3) {
+    const rr = getRotatedRectScreen(d.points, conv);
+    if (!rr) return null;
+    const { q0, q1, q2, q3, ux, uy, nx, ny } = rr;
+    const cornerTol = 10;
+    const edgeTol = 8;
+
+    if (Math.hypot(px - q0.x, py - q0.y) <= cornerTol) {
+      return { drawing: d, kind: 'handle', handleId: 'p0', cursor: getSegmentEndpointCursor(q0.x, q0.y, q2.x, q2.y) };
+    }
+    if (Math.hypot(px - q1.x, py - q1.y) <= cornerTol) {
+      return { drawing: d, kind: 'handle', handleId: 'p1', cursor: getSegmentEndpointCursor(q1.x, q1.y, q3.x, q3.y) };
+    }
+    if (Math.hypot(px - q2.x, py - q2.y) <= cornerTol) {
+      return { drawing: d, kind: 'handle', handleId: 'br', cursor: getSegmentEndpointCursor(q2.x, q2.y, q0.x, q0.y) };
+    }
+    if (Math.hypot(px - q3.x, py - q3.y) <= cornerTol) {
+      return { drawing: d, kind: 'handle', handleId: 'bl', cursor: getSegmentEndpointCursor(q3.x, q3.y, q1.x, q1.y) };
+    }
+
+    const uCursor = getSegmentEndpointCursor(0, 0, ux, uy);
+    const nCursor = getSegmentEndpointCursor(0, 0, nx, ny);
+    if (distToSegment(px, py, q0.x, q0.y, q1.x, q1.y) <= edgeTol) {
+      return { drawing: d, kind: 'handle', handleId: 't', cursor: nCursor };
+    }
+    if (distToSegment(px, py, q3.x, q3.y, q2.x, q2.y) <= edgeTol) {
+      return { drawing: d, kind: 'handle', handleId: 'b', cursor: nCursor };
+    }
+    if (distToSegment(px, py, q0.x, q0.y, q3.x, q3.y) <= edgeTol) {
+      return { drawing: d, kind: 'handle', handleId: 'l', cursor: uCursor };
+    }
+    if (distToSegment(px, py, q1.x, q1.y, q2.x, q2.y) <= edgeTol) {
+      return { drawing: d, kind: 'handle', handleId: 'r', cursor: uCursor };
+    }
+    return null;
+  }
+
+  if (d.type === 'circle' && d.points.length >= 2) {
+    const c = getCircleScreen(d.points, conv);
+    if (!c) return null;
+    const { cx, cy, rx, ry, r } = c;
+    if (Math.hypot(px - rx, py - ry) <= 10) {
+      return { drawing: d, kind: 'handle', handleId: 'p1', cursor: getSegmentEndpointCursor(cx, cy, rx, ry) };
+    }
+    if (Math.hypot(px - cx, py - (cy - r)) <= 9) {
+      return { drawing: d, kind: 'handle', handleId: 't', cursor: 'ns-resize' };
+    }
+    if (Math.hypot(px - (cx + r), py - cy) <= 9) {
+      return { drawing: d, kind: 'handle', handleId: 'r', cursor: 'ew-resize' };
+    }
+    if (Math.hypot(px - cx, py - (cy + r)) <= 9) {
+      return { drawing: d, kind: 'handle', handleId: 'b', cursor: 'ns-resize' };
+    }
+    if (Math.hypot(px - (cx - r), py - cy) <= 9) {
+      return { drawing: d, kind: 'handle', handleId: 'l', cursor: 'ew-resize' };
+    }
+    const dist = Math.hypot(px - cx, py - cy);
+    if (Math.abs(dist - r) <= 8) {
+      return {
+        drawing: d,
+        kind: 'handle',
+        handleId: 'p1',
+        cursor: getSegmentEndpointCursor(cx, cy, px, py),
+      };
     }
     return null;
   }
@@ -640,6 +833,16 @@ export function hitTestDrawings(
         if (px >= minX && px <= maxX && py >= minY && py <= maxY) {
           return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: true };
         }
+      }
+    } else if (d.type === 'rotated_rect' && d.points.length >= 3) {
+      const rr = getRotatedRectScreen(d.points, conv);
+      if (rr && pointInQuad(px, py, [rr.q0, rr.q1, rr.q2, rr.q3])) {
+        return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: true };
+      }
+    } else if (d.type === 'circle' && d.points.length >= 2) {
+      const c = getCircleScreen(d.points, conv);
+      if (c && Math.hypot(px - c.cx, py - c.cy) <= c.r) {
+        return { drawing: d, kind: 'body', cursor: 'move', isInteriorArea: true };
       }
     } else if (d.type === 'text' && d.points[0]) {
       const x1 = timeToX(d.points[0].time);
@@ -956,6 +1159,116 @@ export function applyDrawingDrag(
     return { ...orig, points: [pEntry, pTp, pSl] };
   }
 
+  if (orig.type === 'circle' && orig.points.length >= 2) {
+    const cx = conv.timeToX(orig.points[0].time);
+    const cy = conv.priceToY(orig.points[0].price);
+    const curX = conv.timeToX(curPoint.time);
+    const curY = conv.priceToY(curPoint.price);
+    if (cx !== null && cy !== null && curX !== null && curY !== null && conv.xToTime && conv.yToPrice) {
+      if (h === 't' || h === 'b') {
+        const r = Math.max(4, Math.abs(curY - cy));
+        const ny = h === 't' ? cy - r : cy + r;
+        const t = conv.xToTime(cx);
+        const p = conv.yToPrice(ny);
+        if (t !== null && p !== null) {
+          return { ...orig, points: [orig.points[0], { time: t, price: p }] };
+        }
+      } else if (h === 'l' || h === 'r') {
+        const r = Math.max(4, Math.abs(curX - cx));
+        const nx = h === 'l' ? cx - r : cx + r;
+        const t = conv.xToTime(nx);
+        const p = conv.yToPrice(cy);
+        if (t !== null && p !== null) {
+          return { ...orig, points: [orig.points[0], { time: t, price: p }] };
+        }
+      }
+    }
+    return { ...orig, points: [orig.points[0], curPoint] };
+  }
+
+  if (orig.type === 'rotated_rect' && orig.points.length >= 3) {
+    const rr = getRotatedRectScreen(orig.points, conv);
+    const curX = conv.timeToX(curPoint.time);
+    const curY = conv.priceToY(curPoint.price);
+    if (!rr || curX === null || curY === null || !conv.xToTime || !conv.yToPrice) {
+      return orig;
+    }
+
+    const toChartPt = (sx: number, sy: number, fallback: DrawingPoint): DrawingPoint => {
+      const t = conv.xToTime?.(sx);
+      const p = conv.yToPrice?.(sy);
+      if (t === null || t === undefined || p === null || p === undefined || !Number.isFinite(p)) {
+        return fallback;
+      }
+      return { time: t, price: p };
+    };
+
+    const { q0, q1, ux, uy, nx, ny, height } = rr;
+    const dxCur0 = curX - q0.x;
+    const dyCur0 = curY - q0.y;
+    const dxCur1 = curX - q1.x;
+    const dyCur1 = curY - q1.y;
+
+    if (h === 'b') {
+      const nextH = dxCur0 * nx + dyCur0 * ny;
+      const nextP2 = toChartPt(q0.x + nx * nextH, q0.y + ny * nextH, orig.points[2]);
+      return { ...orig, points: [orig.points[0], orig.points[1], nextP2] };
+    }
+    if (h === 't') {
+      const deltaN = dxCur0 * nx + dyCur0 * ny;
+      const nextP0 = toChartPt(q0.x + nx * deltaN, q0.y + ny * deltaN, orig.points[0]);
+      const nextP1 = toChartPt(q1.x + nx * deltaN, q1.y + ny * deltaN, orig.points[1]);
+      return { ...orig, points: [nextP0, nextP1, orig.points[2]] };
+    }
+    if (h === 'r') {
+      const projU = dxCur0 * ux + dyCur0 * uy;
+      const nextP1 = toChartPt(q0.x + ux * projU, q0.y + uy * projU, orig.points[1]);
+      return { ...orig, points: [orig.points[0], nextP1, orig.points[2]] };
+    }
+    if (h === 'l') {
+      const projU = dxCur1 * ux + dyCur1 * uy;
+      const nextQ0x = q1.x + ux * projU;
+      const nextQ0y = q1.y + uy * projU;
+      const nextP0 = toChartPt(nextQ0x, nextQ0y, orig.points[0]);
+      const nextP2 = toChartPt(nextQ0x + nx * height, nextQ0y + ny * height, orig.points[2]);
+      return { ...orig, points: [nextP0, orig.points[1], nextP2] };
+    }
+    if (h === 'br') {
+      const projU = dxCur0 * ux + dyCur0 * uy;
+      const projN = dxCur0 * nx + dyCur0 * ny;
+      const nextP1 = toChartPt(q0.x + ux * projU, q0.y + uy * projU, orig.points[1]);
+      const nextP2 = toChartPt(q0.x + nx * projN, q0.y + ny * projN, orig.points[2]);
+      return { ...orig, points: [orig.points[0], nextP1, nextP2] };
+    }
+    if (h === 'bl') {
+      const projU = dxCur1 * ux + dyCur1 * uy;
+      const projN = dxCur1 * nx + dyCur1 * ny;
+      const nextQ0x = q1.x + ux * projU;
+      const nextQ0y = q1.y + uy * projU;
+      const nextP0 = toChartPt(nextQ0x, nextQ0y, orig.points[0]);
+      const nextP2 = toChartPt(nextQ0x + nx * projN, nextQ0y + ny * projN, orig.points[2]);
+      return { ...orig, points: [nextP0, orig.points[1], nextP2] };
+    }
+    if (h === 'p0') {
+      const ndx = q1.x - curX;
+      const ndy = q1.y - curY;
+      const nLen = Math.hypot(ndx, ndy);
+      const nnx = nLen > 1e-4 ? -(ndy / nLen) : nx;
+      const nny = nLen > 1e-4 ? ndx / nLen : ny;
+      const nextP2 = toChartPt(curX + nnx * height, curY + nny * height, orig.points[2]);
+      return { ...orig, points: [curPoint, orig.points[1], nextP2] };
+    }
+    if (h === 'p1') {
+      const ndx = curX - q0.x;
+      const ndy = curY - q0.y;
+      const nLen = Math.hypot(ndx, ndy);
+      const nnx = nLen > 1e-4 ? -(ndy / nLen) : nx;
+      const nny = nLen > 1e-4 ? ndx / nLen : ny;
+      const nextP2 = toChartPt(q0.x + nnx * height, q0.y + nny * height, orig.points[2]);
+      return { ...orig, points: [orig.points[0], curPoint, nextP2] };
+    }
+  }
+
   return orig;
 }
 
@@ -968,10 +1281,24 @@ export function renderChartDrawing(
   conv: CoordConverter,
   assetClass: AssetClass,
   symbol: string,
-  options: { isSelected: boolean; isHovered: boolean; isPreview: boolean; isLightTheme?: boolean }
+  options: {
+    isSelected: boolean;
+    isHovered: boolean;
+    isPreview: boolean;
+    isLightTheme?: boolean;
+    candles?: OhlcvCandle[];
+    animTimeMs?: number;
+  }
 ) {
   const { timeToX, priceToY, plotW, plotH } = conv;
-  const { isSelected, isHovered, isPreview, isLightTheme = false } = options;
+  const {
+    isSelected,
+    isHovered,
+    isPreview,
+    isLightTheme = false,
+    candles,
+    animTimeMs = 0,
+  } = options;
 
   const drawColor =
     isLightTheme && item.color.toUpperCase() === '#E2E8F0' ? '#0F172A' : item.color;
@@ -1121,9 +1448,35 @@ export function renderChartDrawing(
     const ry = Math.min(pts[0].y, pts[1].y);
     const rw = Math.abs(pts[1].x - pts[0].x);
     const rh = Math.abs(pts[1].y - pts[0].y);
-    ctx.fillStyle = hexToRgba(item.color, isSelected ? 0.18 : 0.13);
+    ctx.fillStyle = hexToRgba(item.color, isSelected ? 0.2 : isHovered ? 0.17 : 0.14);
     ctx.fillRect(rx, ry, rw, rh);
-    ctx.strokeRect(rx, ry, rw, rh);
+  } else if (item.type === 'rotated_rect') {
+    if (item.points.length >= 3) {
+      const rr = getRotatedRectScreen(item.points, conv);
+      if (rr) {
+        ctx.beginPath();
+        ctx.moveTo(rr.q0.x, rr.q0.y);
+        ctx.lineTo(rr.q1.x, rr.q1.y);
+        ctx.lineTo(rr.q2.x, rr.q2.y);
+        ctx.lineTo(rr.q3.x, rr.q3.y);
+        ctx.closePath();
+        ctx.fillStyle = hexToRgba(item.color, isSelected ? 0.2 : isHovered ? 0.17 : 0.14);
+        ctx.fill();
+      }
+    } else if (pts.length >= 2) {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      ctx.lineTo(pts[1].x, pts[1].y);
+      ctx.stroke();
+    }
+  } else if (item.type === 'circle' && item.points.length >= 2) {
+    const c = getCircleScreen(item.points, conv);
+    if (c) {
+      ctx.beginPath();
+      ctx.arc(c.cx, c.cy, c.r, 0, Math.PI * 2);
+      ctx.fillStyle = hexToRgba(item.color, isSelected ? 0.2 : isHovered ? 0.17 : 0.14);
+      ctx.fill();
+    }
   } else if (item.type === 'measure' && item.points.length >= 2 && pts.length >= 2) {
     const pA = item.points[0];
     const pB = item.points[1];
@@ -1141,12 +1494,9 @@ export function renderChartDrawing(
     const rw = Math.abs(pts[1].x - pts[0].x);
     const rh = Math.abs(pts[1].y - pts[0].y);
 
-    // Translucent range fill + crisp border
-    ctx.fillStyle = hexToRgba(accent, isSelected ? 0.19 : 0.13);
+    // Translucent range fill (borderless body)
+    ctx.fillStyle = hexToRgba(accent, isSelected ? 0.2 : isHovered ? 0.17 : 0.14);
     ctx.fillRect(rx, ry, rw, rh);
-    ctx.strokeStyle = hexToRgba(accent, isSelected ? 0.95 : 0.75);
-    ctx.lineWidth = isSelected ? 1.5 : 1;
-    ctx.strokeRect(rx, ry, rw, rh);
 
     // Dashed A -> B direct diagonal
     ctx.save();
@@ -1311,33 +1661,145 @@ export function renderChartDrawing(
       const entryPrice = item.points[0].price;
       const tpPrice = item.points[1].price;
       const slPrice = item.points[2].price;
+      const entryTime = item.points[0].time;
+      const boxEndTime = Math.max(entryTime, item.points[1].time);
 
       const profitColor = '#26A69A';
       const lossColor = '#EF5350';
 
-      // Profit zone (Entry <-> Target)
+      // Borderless translucent Profit & Loss body zones
       const tpTopY = Math.min(yEntry, yTp);
       const tpH = Math.abs(yTp - yEntry);
-      ctx.fillStyle = hexToRgba(profitColor, isPreview ? 0.14 : isSelected ? 0.25 : 0.18);
+      ctx.fillStyle = hexToRgba(profitColor, isPreview ? 0.13 : isSelected ? 0.2 : 0.14);
       ctx.fillRect(leftX, tpTopY, boxW, tpH);
-      ctx.strokeStyle = hexToRgba(profitColor, isSelected ? 0.95 : 0.72);
-      ctx.lineWidth = isSelected ? 1.4 : 1;
-      ctx.strokeRect(leftX, tpTopY, boxW, tpH);
 
-      // Loss zone (Entry <-> Stop)
       const slTopY = Math.min(yEntry, ySl);
       const slH = Math.abs(ySl - yEntry);
-      ctx.fillStyle = hexToRgba(lossColor, isPreview ? 0.14 : isSelected ? 0.25 : 0.18);
+      ctx.fillStyle = hexToRgba(lossColor, isPreview ? 0.13 : isSelected ? 0.2 : 0.14);
       ctx.fillRect(leftX, slTopY, boxW, slH);
-      ctx.strokeStyle = hexToRgba(lossColor, isSelected ? 0.95 : 0.72);
-      ctx.lineWidth = isSelected ? 1.4 : 1;
-      ctx.strokeRect(leftX, slTopY, boxW, slH);
 
-      // Crisp Entry Baseline
+      // Evaluate real candle progression (TP hit, SL hit, or open excursion)
+      let outcome: 'tp' | 'sl' | 'open' | 'none' = 'none';
+      let progressTime = entryTime;
+      let progressPrice = entryPrice;
+
+      if (!isPreview && candles && candles.length > 0 && boxEndTime >= entryTime) {
+        let entryIdx = -1;
+        for (let i = 0; i < candles.length; i++) {
+          if (candles[i].time >= entryTime) {
+            entryIdx = i;
+            break;
+          }
+        }
+        if (entryIdx >= 0 && entryIdx < candles.length - 1) {
+          for (let i = entryIdx + 1; i < candles.length; i++) {
+            const c = candles[i];
+            if (c.time > boxEndTime) break;
+
+            const hitTp = isLong ? c.high >= tpPrice : c.low <= tpPrice;
+            const hitSl = isLong ? c.low <= slPrice : c.high >= slPrice;
+
+            if (hitTp && hitSl) {
+              const tpFirst =
+                Math.abs(c.open - tpPrice) <= Math.abs(c.open - slPrice);
+              outcome = tpFirst ? 'tp' : 'sl';
+              progressTime = c.time;
+              progressPrice = tpFirst ? tpPrice : slPrice;
+              break;
+            } else if (hitTp) {
+              outcome = 'tp';
+              progressTime = c.time;
+              progressPrice = tpPrice;
+              break;
+            } else if (hitSl) {
+              outcome = 'sl';
+              progressTime = c.time;
+              progressPrice = slPrice;
+              break;
+            } else {
+              outcome = 'open';
+              progressTime = c.time;
+              progressPrice = c.close;
+            }
+          }
+        }
+      }
+
+      // Draw darker active progress fill + animated dashed trajectory line + pulsing hit/live beacon
+      if (outcome !== 'none') {
+        const rawProgX = timeToX(progressTime);
+        const progX = rawProgX !== null ? Math.max(leftX, Math.min(rightX, rawProgX)) : x0;
+        const clampedPrice = isLong
+          ? Math.max(slPrice, Math.min(tpPrice, progressPrice))
+          : Math.min(slPrice, Math.max(tpPrice, progressPrice));
+        const progY =
+          outcome === 'tp'
+            ? yTp
+            : outcome === 'sl'
+            ? ySl
+            : priceToY(clampedPrice) ?? yEntry;
+
+        const spanLeft = Math.min(x0, progX);
+        const spanW = Math.max(2, Math.abs(progX - x0));
+
+        if (outcome === 'tp') {
+          ctx.fillStyle = hexToRgba(profitColor, 0.23);
+          ctx.fillRect(spanLeft, tpTopY, spanW, tpH);
+        } else if (outcome === 'sl') {
+          ctx.fillStyle = hexToRgba(lossColor, 0.23);
+          ctx.fillRect(spanLeft, slTopY, spanW, slH);
+        } else {
+          const inProfit = isLong ? progressPrice >= entryPrice : progressPrice <= entryPrice;
+          const activeColor = inProfit ? profitColor : lossColor;
+          const activeTopY = Math.min(yEntry, progY);
+          const activeH = Math.max(2, Math.abs(progY - yEntry));
+          ctx.fillStyle = hexToRgba(activeColor, 0.2);
+          ctx.fillRect(spanLeft, activeTopY, spanW, activeH);
+        }
+
+        const trajColor =
+          outcome === 'tp'
+            ? profitColor
+            : outcome === 'sl'
+            ? lossColor
+            : (isLong ? progressPrice >= entryPrice : progressPrice <= entryPrice)
+            ? profitColor
+            : lossColor;
+
+        // Animated dashed Entry -> Exit/Current trajectory line
+        ctx.save();
+        ctx.strokeStyle = trajColor;
+        ctx.lineWidth = outcome === 'open' ? 1.35 : 1.6;
+        ctx.setLineDash([5, 4]);
+        ctx.lineDashOffset = -((animTimeMs * 0.022) % 18);
+        ctx.beginPath();
+        ctx.moveTo(x0, yEntry);
+        ctx.lineTo(progX, progY);
+        ctx.stroke();
+
+        // Pulsing hit or live progress dot
+        const pulsePhase = (Math.sin(animTimeMs * 0.0055) + 1) * 0.5;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(progX, progY, 4.5 + pulsePhase * 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = hexToRgba(trajColor, 0.16 + (1 - pulsePhase) * 0.24);
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(progX, progY, outcome === 'open' ? 3 : 3.75, 0, Math.PI * 2);
+        ctx.fillStyle = trajColor;
+        ctx.fill();
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = isLightTheme ? '#FFFFFF' : '#0F131A';
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Subtle Entry midline separating TP & SL bodies
       ctx.save();
       ctx.setLineDash([]);
-      ctx.strokeStyle = isLightTheme ? '#0F172A' : '#E2E8F0';
-      ctx.lineWidth = isSelected ? 2 : 1.5;
+      ctx.strokeStyle = isLightTheme ? 'rgba(15, 23, 42, 0.55)' : 'rgba(226, 232, 240, 0.55)';
+      ctx.lineWidth = isSelected ? 1.75 : 1.15;
       ctx.beginPath();
       ctx.moveTo(leftX, yEntry);
       ctx.lineTo(rightX, yEntry);
@@ -1355,7 +1817,20 @@ export function renderChartDrawing(
 
       const tpText = `TP ${formatMarketPrice(tpPrice, assetClass, symbol)} (+${tpPips.toFixed(pipCfg.decimals)} ${pipCfg.unit}, +${tpPct.toFixed(2)}%)`;
       const slText = `SL ${formatMarketPrice(slPrice, assetClass, symbol)} (-${slPips.toFixed(pipCfg.decimals)} ${pipCfg.unit}, -${slPct.toFixed(2)}%)`;
-      const midText = `${isLong ? 'Long' : 'Short'} · R:R ${rrRatio.toFixed(2)}`;
+      const openDiff = isLong ? progressPrice - entryPrice : entryPrice - progressPrice;
+      const openPips = openDiff / pipCfg.pipSize;
+      const openSign = openPips >= 0 ? '+' : '-';
+      const statusLabel =
+        outcome === 'tp'
+          ? `TP Hit (+${tpPips.toFixed(pipCfg.decimals)} ${pipCfg.unit})`
+          : outcome === 'sl'
+          ? `SL Hit (-${slPips.toFixed(pipCfg.decimals)} ${pipCfg.unit})`
+          : outcome === 'open'
+          ? `${openSign}${Math.abs(openPips).toFixed(pipCfg.decimals)} ${pipCfg.unit}`
+          : null;
+      const midText = statusLabel
+        ? `${isLong ? 'Long' : 'Short'} · ${statusLabel} · R:R ${rrRatio.toFixed(2)}`
+        : `${isLong ? 'Long' : 'Short'} · R:R ${rrRatio.toFixed(2)}`;
 
       ctx.font = '600 10px JetBrains Mono, monospace';
       const drawBadge = (text: string, centerY: number, bg: string, fg: string, borderCol?: string) => {
@@ -1383,13 +1858,31 @@ export function renderChartDrawing(
           const slLabelY = isLong ? ySl - 12 : ySl + 12;
           drawBadge(slText, slLabelY, lossColor, '#FFFFFF');
         }
-        drawBadge(
-          midText,
-          yEntry,
-          isLightTheme ? 'rgba(255, 255, 255, 0.96)' : 'rgba(15, 19, 26, 0.94)',
-          isLightTheme ? '#0F172A' : '#F8FAFC',
-          isSelected ? (isLightTheme ? '#0F172A' : '#FFFFFF') : isLightTheme ? '#CBD5E1' : '#334155'
-        );
+        const midBg =
+          outcome === 'tp'
+            ? '#0D9488'
+            : outcome === 'sl'
+            ? '#DC2626'
+            : isLightTheme
+            ? 'rgba(255, 255, 255, 0.96)'
+            : 'rgba(15, 19, 26, 0.94)';
+        const midFg =
+          outcome === 'tp' || outcome === 'sl'
+            ? '#FFFFFF'
+            : isLightTheme
+            ? '#0F172A'
+            : '#F8FAFC';
+        const midBorder =
+          outcome === 'tp' || outcome === 'sl'
+            ? undefined
+            : isSelected
+            ? isLightTheme
+              ? '#0F172A'
+              : '#FFFFFF'
+            : isLightTheme
+            ? '#CBD5E1'
+            : '#334155';
+        drawBadge(midText, yEntry, midBg, midFg, midBorder);
       }
       ctx.restore();
     }
@@ -1417,14 +1910,15 @@ export function renderChartDrawing(
   if ((isSelected || isHovered || isPreview) && item.type !== 'text') {
     ctx.setLineDash([]);
     const handles: DrawingHandle[] = isPreview
-      ? (item.type === 'elliott' || item.type === 'polyline' ? pts : pts.slice(0, 2)).map(
-          (p, idx) => ({
-            id: `p${idx}` as HandleKind,
-            x: p.x,
-            y: p.y,
-            cursor: 'crosshair',
-          })
-        )
+      ? (item.type === 'elliott' || item.type === 'polyline' || item.type === 'rotated_rect'
+          ? pts
+          : pts.slice(0, 2)
+        ).map((p, idx) => ({
+          id: `p${idx}` as HandleKind,
+          x: p.x,
+          y: p.y,
+          cursor: 'crosshair',
+        }))
       : getDrawingHandles(
           {
             id: item.id ?? 'preview',

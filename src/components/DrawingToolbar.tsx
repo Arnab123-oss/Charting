@@ -118,6 +118,40 @@ const ShortPositionIcon: React.FC<{ className?: string }> = ({ className }) => (
   </svg>
 );
 
+const RotatedRectangleIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.7"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <polygon points="4 13 13 4 20 11 11 20" />
+    <circle cx="4" cy="13" r="1.5" fill="currentColor" />
+    <circle cx="13" cy="4" r="1.5" fill="currentColor" />
+    <circle cx="20" cy="11" r="1.5" fill="currentColor" />
+    <circle cx="11" cy="20" r="1.5" fill="currentColor" />
+  </svg>
+);
+
+const CircleToolIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.75"
+    className={className}
+    aria-hidden="true"
+  >
+    <circle cx="11.5" cy="12" r="7.2" />
+    <circle cx="11.5" cy="12" r="1.6" />
+    <circle cx="18.7" cy="12" r="1.6" fill="currentColor" />
+  </svg>
+);
+
 interface ToolOption {
   id: DrawingToolId;
   label: string;
@@ -191,18 +225,33 @@ const POSITION_TOOLS: ToolOption[] = [
   },
 ];
 
+const SHAPE_GROUP_TOOLS: ToolOption[] = [
+  {
+    id: 'rect',
+    label: 'Rectangle Zone (drag or 2 clicks)',
+    shortLabel: 'Rectangle',
+    icon: Square,
+  },
+  {
+    id: 'rotated_rect',
+    label: 'Rotated Rectangle (draw baseline A → B, then width C)',
+    shortLabel: 'Rotated rectangle',
+    icon: RotatedRectangleIcon,
+  },
+  {
+    id: 'circle',
+    label: 'Circle (click center & drag radius)',
+    shortLabel: 'Circle',
+    icon: CircleToolIcon,
+  },
+];
+
 const STANDALONE_BOTTOM_TOOLS: ToolOption[] = [
   {
     id: 'fib',
     label: 'Fibonacci Retracement (drag or 2 clicks)',
     shortLabel: 'Fibonacci',
     icon: SlidersHorizontal,
-  },
-  {
-    id: 'rect',
-    label: 'Rectangle Zone (drag or 2 clicks)',
-    shortLabel: 'Rectangle',
-    icon: Square,
   },
   {
     id: 'brush',
@@ -245,7 +294,7 @@ function isLightSwatch(hex: string): boolean {
   return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.68;
 }
 
-type FlyoutGroupId = 'lines' | 'waves' | 'palette';
+type FlyoutGroupId = 'lines' | 'waves' | 'shapes' | 'palette';
 
 export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
   activeTool,
@@ -265,11 +314,13 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
   const asideRef = useRef<HTMLElement>(null);
   const linesRowRef = useRef<HTMLDivElement>(null);
   const wavesRowRef = useRef<HTMLDivElement>(null);
+  const shapesRowRef = useRef<HTMLDivElement>(null);
   const paletteBtnRef = useRef<HTMLButtonElement>(null);
   const flyoutRef = useRef<HTMLDivElement>(null);
 
   const [lastLineTool, setLastLineTool] = useState<DrawingToolId>('hsegment');
   const [lastWaveTool, setLastWaveTool] = useState<DrawingToolId>('elliott');
+  const [lastShapeTool, setLastShapeTool] = useState<DrawingToolId>('rect');
   const [openFlyout, setOpenFlyout] = useState<{
     group: FlyoutGroupId;
     top: number;
@@ -280,6 +331,8 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
       setLastLineTool(activeTool);
     } else if (WAVE_GROUP_TOOLS.some((t) => t.id === activeTool)) {
       setLastWaveTool(activeTool);
+    } else if (SHAPE_GROUP_TOOLS.some((t) => t.id === activeTool)) {
+      setLastShapeTool(activeTool);
     }
   }, [activeTool]);
 
@@ -291,6 +344,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
         flyoutRef.current?.contains(target) ||
         linesRowRef.current?.contains(target) ||
         wavesRowRef.current?.contains(target) ||
+        shapesRowRef.current?.contains(target) ||
         paletteBtnRef.current?.contains(target)
       ) {
         return;
@@ -318,13 +372,13 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
     const asideRect = asideRef.current?.getBoundingClientRect();
     const anchorRect = anchorEl?.getBoundingClientRect();
     const rawTop = asideRect && anchorRect ? anchorRect.top - asideRect.top : 64;
-    const maxTop = asideRect ? Math.max(8, asideRect.height - (group === 'palette' ? 210 : 140)) : rawTop;
+    const maxTop = asideRect ? Math.max(8, asideRect.height - (group === 'palette' ? 210 : 150)) : rawTop;
     const top = Math.max(4, Math.min(rawTop, maxTop));
     setOpenFlyout({ group, top });
   };
 
   const renderGroupedButton = (
-    group: 'lines' | 'waves',
+    group: 'lines' | 'waves' | 'shapes',
     tools: ToolOption[],
     lastSelectedId: DrawingToolId,
     rowRef: React.RefObject<HTMLDivElement | null>,
@@ -399,6 +453,8 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
       ? LINE_GROUP_TOOLS
       : openFlyout?.group === 'waves'
       ? WAVE_GROUP_TOOLS
+      : openFlyout?.group === 'shapes'
+      ? SHAPE_GROUP_TOOLS
       : [];
 
   const activeColorDisplay =
@@ -489,6 +545,15 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
             </button>
           );
         })}
+
+        {/* Shapes Group (Rectangle, Rotated Rectangle, Circle) */}
+        {renderGroupedButton(
+          'shapes',
+          SHAPE_GROUP_TOOLS,
+          lastShapeTool,
+          shapesRowRef,
+          'Open all shape tools'
+        )}
 
         {STANDALONE_BOTTOM_TOOLS.map((tool) => {
           const Icon = tool.icon;
@@ -644,6 +709,8 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
               ? 'Line Drawing Tools'
               : openFlyout.group === 'waves'
               ? 'Wave Drawing Tools'
+              : openFlyout.group === 'shapes'
+              ? 'Shape Drawing Tools'
               : 'Drawing Color Palette'
           }
           style={{ top: `${openFlyout.top}px` }}
@@ -733,7 +800,11 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
                   isLightTheme ? 'text-slate-400' : 'text-slate-500'
                 }`}
               >
-                {openFlyout.group === 'lines' ? 'Line Tools' : 'Wave Tools'}
+                {openFlyout.group === 'lines'
+                  ? 'Line Tools'
+                  : openFlyout.group === 'waves'
+                  ? 'Wave Tools'
+                  : 'Shape Tools'}
               </div>
               <div className="space-y-0.5">
                 {flyoutTools.map((tool) => {
@@ -748,8 +819,10 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
                       onClick={() => {
                         if (openFlyout.group === 'lines') {
                           setLastLineTool(tool.id);
-                        } else {
+                        } else if (openFlyout.group === 'waves') {
                           setLastWaveTool(tool.id);
+                        } else if (openFlyout.group === 'shapes') {
+                          setLastShapeTool(tool.id);
                         }
                         onSelectTool(tool.id);
                         setOpenFlyout(null);

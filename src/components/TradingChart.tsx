@@ -83,6 +83,7 @@ import { isMarketClosedBySchedule } from '../utils/marketHours';
 interface TradingChartProps {
   symbol: string;
   displaySymbol: string;
+  assetName?: string;
   assetClass: AssetClass;
   interval: ChartInterval;
   candles: OhlcvCandle[];
@@ -313,6 +314,7 @@ function sanitizeCandlesForInterval(
 export const TradingChart: React.FC<TradingChartProps> = ({
   symbol,
   displaySymbol,
+  assetName,
   assetClass,
   interval,
   candles,
@@ -392,6 +394,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const dragSessionRef = useRef<DragSession | null>(null);
   const activeEditDrawingRef = useRef<ChartDrawing | null>(null);
   const hoveredDrawingIdRef = useRef<string | null>(null);
+  const hoverPxRef = useRef<{ x: number; y: number } | null>(null);
+  const touchTapCandidateRef = useRef<{ downTime: number; x: number; y: number } | null>(null);
+  const lastTouchTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const lastTouchTimeRef = useRef<number>(0);
   const hasMoreHistoryRef = useRef(hasMoreHistory);
   const loadingMoreHistoryRef = useRef(loadingMoreHistory);
   const onLoadMoreHistoryRef = useRef(onLoadMoreHistory);
@@ -579,10 +585,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       },
       timeToLogical,
       logicalToTime,
+      xToTime,
+      yToPrice: (py) => {
+        const p = series.coordinateToPrice(py);
+        return p === null || !Number.isFinite(p) ? null : Number(p);
+      },
       plotW: Math.max(0, el.clientWidth - priceAxisWidth),
       plotH: Math.max(0, el.clientHeight - timeAxisHeight),
     };
-  }, [timeToX, timeToLogical, logicalToTime]);
+  }, [timeToX, xToTime, timeToLogical, logicalToTime]);
 
   const buildPositionPoints = useCallback(
     (entryPoint: DrawingPoint, logical: number | null, side: 'long' | 'short'): DrawingPoint[] => {
@@ -687,6 +698,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     const activeEdit = activeEditDrawingRef.current;
     const hoveredId = hoveredDrawingIdRef.current;
+    const animNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     for (const d of drawings) {
       const effective = activeEdit && activeEdit.id === d.id ? activeEdit : d;
@@ -695,7 +707,29 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         isHovered: effective.id === hoveredId || (activeEdit !== null && activeEdit.id === effective.id),
         isPreview: false,
         isLightTheme,
+        candles: workingCandlesRef.current,
+        animTimeMs: animNowMs,
       });
+    }
+
+    // Full-chart dashed crosshair guide lines whenever a drawing tool is active
+    if (!replaySelecting && activeTool !== 'cursor' && hoverPxRef.current) {
+      const { x: hx, y: hy } = hoverPxRef.current;
+      if (hx >= 0 && hx <= conv.plotW && hy >= 0 && hy <= conv.plotH) {
+        ctx.save();
+        ctx.strokeStyle = isLightTheme
+          ? 'rgba(71, 85, 105, 0.58)'
+          : 'rgba(148, 163, 184, 0.52)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(0, hy);
+        ctx.lineTo(conv.plotW, hy);
+        ctx.moveTo(hx, 0);
+        ctx.lineTo(hx, conv.plotH);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // Active preview while placing a new drawing
@@ -735,6 +769,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             type: activeTool,
             points: buildPositionPoints(hoverPoint, null, activeTool),
             color: activeTool === 'long' ? '#26A69A' : '#EF5350',
+          },
+          conv,
+          assetClass,
+          symbol,
+          { isSelected: false, isHovered: false, isPreview: true, isLightTheme }
+        );
+      } else if (activeTool === 'rotated_rect' && draftPoints.length === 2) {
+        renderChartDrawing(
+          ctx,
+          {
+            type: 'rotated_rect',
+            points: [draftPoints[0], draftPoints[1], hoverPoint],
+            color: drawingColor,
           },
           conv,
           assetClass,
@@ -851,6 +898,25 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     requestAnimationFrame(() => renderOverlayRef.current());
   }, [renderOverlay, liveReadout]);
 
+  const hasPositionDrawings = useMemo(
+    () => drawings.some((d) => d.type === 'long' || d.type === 'short'),
+    [drawings]
+  );
+
+  useEffect(() => {
+    if (!hasPositionDrawings) return;
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      renderOverlayRef.current();
+    }, 65);
+    return () => window.clearInterval(id);
+  }, [hasPositionDrawings]);
+
   // Center chart on a drawing when picked from Saved Layouts & Drawings
   useEffect(() => {
     if (!focusDrawingRequest) return;
@@ -928,6 +994,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     dragSessionRef.current = null;
     activeEditDrawingRef.current = null;
     hoveredDrawingIdRef.current = null;
+    hoverPxRef.current = null;
     setEditPaletteOpen(false);
     setContextMenu(null);
   }, [activeTool, symbol, interval, replaySelecting]);
@@ -958,7 +1025,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
   useEffect(() => {
     if (!contextMenu) return;
-    const handlePointerDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: PointerEvent) => {
       if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
         setContextMenu(null);
       }
@@ -968,10 +1035,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         setContextMenu(null);
       }
     };
-    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [contextMenu]);
@@ -2381,8 +2448,75 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     [clientToChartPoint, getCoordConverter, setChartCursor]
   );
 
+  const openContextMenuAtClientPos = useCallback(
+    (clientX: number, clientY: number) => {
+      if (replaySelecting || activeTool !== 'cursor') return;
+
+      const el = containerRef.current;
+      const wrapper = chartWrapperRef.current;
+      const series = mainSeriesRef.current;
+      const conv = getCoordConverter();
+      if (!el || !wrapper) return;
+
+      const elRect = el.getBoundingClientRect();
+      const wrapRect = wrapper.getBoundingClientRect();
+      const canvasX = clientX - elRect.left;
+      const canvasY = clientY - elRect.top;
+
+      const rawPrice = series ? series.coordinateToPrice(canvasY) : null;
+      const cursorPrice =
+        rawPrice !== null && Number.isFinite(rawPrice) ? Number(rawPrice) : null;
+
+      let hitDrawingId: string | null = null;
+      if (conv && canvasX >= 0 && canvasY >= 0 && canvasX <= conv.plotW && canvasY <= conv.plotH) {
+        const ctx = overlayCanvasRef.current?.getContext('2d') ?? null;
+        const hit = hitTestDrawings(
+          canvasX,
+          canvasY,
+          drawingsRef.current,
+          selectedDrawingIdRef.current,
+          conv,
+          ctx
+        );
+        if (hit) {
+          hitDrawingId = hit.drawing.id;
+          if (hit.drawing.id !== selectedDrawingIdRef.current) {
+            onSelectDrawing(hit.drawing.id);
+          }
+        }
+      }
+
+      const menuW = Math.min(244, Math.max(180, wrapRect.width - 16));
+      const menuH = Math.min(310, Math.max(200, wrapRect.height - 16));
+      const relX = clientX - wrapRect.left;
+      const relY = clientY - wrapRect.top;
+      const x = Math.max(8, Math.min(relX, Math.max(8, wrapRect.width - menuW - 8)));
+      const y = Math.max(8, Math.min(relY, Math.max(8, wrapRect.height - menuH - 8)));
+
+      setEditPaletteOpen(false);
+      setContextMenu({ x, y, cursorPrice, hitDrawingId });
+    },
+    [replaySelecting, activeTool, getCoordConverter, onSelectDrawing]
+  );
+
   // Cursor-mode capture handlers on chart viewport (never blocks buttons outside viewport)
   const handleViewportPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'touch') {
+      lastTouchTimeRef.current = Date.now();
+      const el = containerRef.current;
+      if (!e.isPrimary || replaySelecting || activeTool !== 'cursor' || contextMenu || !el) {
+        touchTapCandidateRef.current = null;
+        if (!e.isPrimary) lastTouchTapRef.current = null;
+      } else {
+        const rect = el.getBoundingClientRect();
+        touchTapCandidateRef.current = {
+          downTime: Date.now(),
+          x: e.clientX - rect.left,
+          y: e.clientY - rect.top,
+        };
+      }
+    }
+
     if (activeTool !== 'cursor' || e.button !== 0) return;
 
     const el = containerRef.current;
@@ -2478,6 +2612,46 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
   };
 
+  const handleViewportPointerUpCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (
+      e.pointerType !== 'touch' ||
+      !e.isPrimary ||
+      !touchTapCandidateRef.current ||
+      activeTool !== 'cursor' ||
+      replaySelecting
+    ) {
+      return;
+    }
+
+    const tapCand = touchTapCandidateRef.current;
+    touchTapCandidateRef.current = null;
+    lastTouchTimeRef.current = Date.now();
+
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const upX = e.clientX - rect.left;
+    const upY = e.clientY - rect.top;
+    const now = Date.now();
+    const moved = Math.hypot(upX - tapCand.x, upY - tapCand.y);
+    const duration = now - tapCand.downTime;
+
+    if (moved <= 14 && duration <= 320 && (!dragSessionRef.current || !dragSessionRef.current.hasMoved)) {
+      const prev = lastTouchTapRef.current;
+      if (prev && now - prev.time <= 360 && Math.hypot(upX - prev.x, upY - prev.y) <= 38) {
+        lastTouchTapRef.current = null;
+        e.preventDefault();
+        e.stopPropagation();
+        pointerDownPosRef.current = null;
+        openContextMenuAtClientPos(e.clientX, e.clientY);
+        return;
+      }
+      lastTouchTapRef.current = { time: now, x: upX, y: upY };
+    } else {
+      lastTouchTapRef.current = null;
+    }
+  };
+
   const handleViewportPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activeTool !== 'cursor' || !pointerDownPosRef.current) return;
     const el = containerRef.current;
@@ -2499,6 +2673,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
   const handleViewportDoubleClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
     if (activeTool !== 'cursor') return;
+    if (Date.now() - lastTouchTimeRef.current < 600) return;
+
     const el = containerRef.current;
     const conv = getCoordConverter();
     if (!el || !conv) return;
@@ -2534,50 +2710,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const handleViewportContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     if (replaySelecting || activeTool !== 'cursor') return;
     e.preventDefault();
-
-    const el = containerRef.current;
-    const wrapper = chartWrapperRef.current;
-    const series = mainSeriesRef.current;
-    const conv = getCoordConverter();
-    if (!el || !wrapper) return;
-
-    const elRect = el.getBoundingClientRect();
-    const wrapRect = wrapper.getBoundingClientRect();
-    const canvasX = e.clientX - elRect.left;
-    const canvasY = e.clientY - elRect.top;
-
-    const rawPrice = series ? series.coordinateToPrice(canvasY) : null;
-    const cursorPrice =
-      rawPrice !== null && Number.isFinite(rawPrice) ? Number(rawPrice) : null;
-
-    let hitDrawingId: string | null = null;
-    if (conv && canvasX >= 0 && canvasY >= 0 && canvasX <= conv.plotW && canvasY <= conv.plotH) {
-      const ctx = overlayCanvasRef.current?.getContext('2d') ?? null;
-      const hit = hitTestDrawings(
-        canvasX,
-        canvasY,
-        drawingsRef.current,
-        selectedDrawingIdRef.current,
-        conv,
-        ctx
-      );
-      if (hit) {
-        hitDrawingId = hit.drawing.id;
-        if (hit.drawing.id !== selectedDrawingIdRef.current) {
-          onSelectDrawing(hit.drawing.id);
-        }
-      }
-    }
-
-    const menuW = 244;
-    const menuH = 290;
-    const relX = e.clientX - wrapRect.left;
-    const relY = e.clientY - wrapRect.top;
-    const x = Math.max(8, Math.min(relX, Math.max(8, wrapRect.width - menuW - 8)));
-    const y = Math.max(8, Math.min(relY, Math.max(8, wrapRect.height - menuH - 8)));
-
-    setEditPaletteOpen(false);
-    setContextMenu({ x, y, cursorPrice, hitDrawingId });
+    openContextMenuAtClientPos(e.clientX, e.clientY);
   };
 
   // Interactive drawing surface events when a drawing tool is active
@@ -2655,7 +2788,34 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       return;
     }
 
-    // 2-point tools: trendline, hsegment, ray, measure, fib, rect
+    if (activeTool === 'rotated_rect') {
+      if (draftPoints.length === 0) {
+        drawStartPxRef.current = { x: hit.x, y: hit.y };
+        setDraftPoints([hit.point]);
+        setHoverPoint(hit.point);
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } else if (draftPoints.length === 1) {
+        drawStartPxRef.current = null;
+        setDraftPoints([draftPoints[0], hit.point]);
+        setHoverPoint(hit.point);
+      } else {
+        onAddDrawing({
+          id: `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          symbol,
+          type: 'rotated_rect',
+          points: [draftPoints[0], draftPoints[1], hit.point],
+          color: drawingColor,
+          createdAt: Date.now(),
+        });
+        setDraftPoints([]);
+        setHoverPoint(null);
+        drawStartPxRef.current = null;
+        onSelectTool('cursor');
+      }
+      return;
+    }
+
+    // 2-point tools: trendline, hsegment, ray, measure, fib, rect, circle
     if (draftPoints.length === 0) {
       drawStartPxRef.current = { x: hit.x, y: hit.y };
       setDraftPoints([hit.point]);
@@ -2686,15 +2846,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const hit = clientToChartPoint(e.clientX, e.clientY);
     if (!hit) return;
 
+    hoverPxRef.current = { x: hit.x, y: hit.y };
+
     if (activeTool === 'brush' && isBrushingRef.current) {
       const prev = brushPointsRef.current[brushPointsRef.current.length - 1];
       if (!prev || prev.time !== hit.point.time || Math.abs(prev.price - hit.point.price) > 0) {
         brushPointsRef.current = [...brushPointsRef.current, hit.point];
         setBrushPreview([...brushPointsRef.current]);
       }
+      requestAnimationFrame(() => renderOverlayRef.current());
       return;
     }
     setHoverPoint(hit.point);
+    requestAnimationFrame(() => renderOverlayRef.current());
   };
 
   const handleDrawPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2725,7 +2889,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       return;
     }
 
-    // Complete 2-point drawing immediately on release if user dragged >= 8px
+    // Complete 2-point drawing (or advance rotated_rect baseline) on release if dragged >= 8px
     if (
       activeTool !== 'cursor' &&
       activeTool !== 'hline' &&
@@ -2742,6 +2906,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const start = drawStartPxRef.current;
       drawStartPxRef.current = null;
       if (hit && Math.hypot(hit.x - start.x, hit.y - start.y) >= 8) {
+        if (activeTool === 'rotated_rect') {
+          setDraftPoints([draftPoints[0], hit.point]);
+          setHoverPoint(hit.point);
+          return;
+        }
         const pointB =
           activeTool === 'hsegment'
             ? { time: hit.point.time, price: draftPoints[0].price }
@@ -2874,19 +3043,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       className="relative flex h-full w-full flex-col"
       style={{ backgroundColor: settings.chartBgColor }}
     >
-      {/* Floating OHLCV + Candle Countdown Legend Bar */}
-      <div
-        className={`pointer-events-none absolute top-3 left-3 z-20 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md px-2.5 py-1.5 backdrop-blur-xs ${
-          isLightTheme ? 'bg-white/88' : 'bg-[#0F131A]/85'
-        }`}
-      >
-        <div className="flex items-center gap-2">
+      {/* Borderless Transparent OHLCV + Candle Countdown Legend */}
+      <div className="pointer-events-none absolute top-2.5 left-3 z-20 flex max-w-[calc(100%-96px)] flex-col gap-0.5 select-none">
+        {/* Line 1: Symbol · Timeframe · Live Status · OHLC + Change */}
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
           <span
-            className="font-display text-xs font-semibold"
+            className="font-display text-[13px] font-semibold leading-tight"
             style={{ color: legendPrimaryColor }}
           >
+            {assetName ? `${assetName} · ` : ''}
             {displaySymbol} · {interval}
           </span>
+
           {isReplayMode ? (
             <span className="font-mono text-[10px] font-semibold tracking-wider text-amber-400">
               REPLAY
@@ -2902,132 +3070,159 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           ) : (
             liveStreaming && (
               <span
-                className="inline-block h-1.5 w-1.5 rounded-full transition-transform"
-                style={{
-                  backgroundColor:
-                    tickPulse === 'up'
-                      ? upCol
-                      : tickPulse === 'down'
-                      ? downCol
-                      : '#14B8A6',
-                  transform: tickPulse ? 'scale(1.25)' : 'scale(1)',
-                }}
-              />
+                className={`inline-flex h-4 w-4 items-center justify-center rounded-full ${
+                  isLightTheme ? 'bg-emerald-500/15' : 'bg-emerald-400/15'
+                }`}
+                title="Live streaming"
+              >
+                <span
+                  className="inline-block h-1.5 w-1.5 rounded-full transition-transform"
+                  style={{
+                    backgroundColor:
+                      tickPulse === 'up'
+                        ? upCol
+                        : tickPulse === 'down'
+                        ? downCol
+                        : '#10B981',
+                    transform: tickPulse ? 'scale(1.25)' : 'scale(1)',
+                  }}
+                />
+              </span>
             )
+          )}
+
+          {readout && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11.5px] tabular-nums">
+              <span style={{ color: legendLabelColor }}>
+                O
+                <span className="ml-0.5" style={{ color: ohlcValueColor }}>
+                  {formatMarketPrice(readout.open, assetClass, symbol)}
+                </span>
+              </span>
+              <span style={{ color: legendLabelColor }}>
+                H
+                <span className="ml-0.5" style={{ color: ohlcValueColor }}>
+                  {formatMarketPrice(readout.high, assetClass, symbol)}
+                </span>
+              </span>
+              <span style={{ color: legendLabelColor }}>
+                L
+                <span className="ml-0.5" style={{ color: ohlcValueColor }}>
+                  {formatMarketPrice(readout.low, assetClass, symbol)}
+                </span>
+              </span>
+              <span style={{ color: legendLabelColor }}>
+                C
+                <span className="ml-0.5" style={{ color: ohlcValueColor }}>
+                  {formatMarketPrice(readout.close, assetClass, symbol)}
+                </span>
+              </span>
+              <span style={{ color: ohlcValueColor }}>
+                {readout.change >= 0 ? '+' : ''}
+                {formatMarketPrice(readout.change, assetClass, symbol)} (
+                {readout.change >= 0 ? '+' : ''}
+                {readout.changePercent.toFixed(2)}%)
+              </span>
+              {settings.showCountdown && !isReplayMode && marketOpen && (
+                <span className="text-[11px]" style={{ color: legendLabelColor }}>
+                  Close{' '}
+                  <span
+                    className={`font-semibold ${
+                      isLightTheme ? 'text-amber-600' : 'text-amber-300'
+                    }`}
+                  >
+                    {countdownText}
+                  </span>
+                </span>
+              )}
+            </div>
           )}
         </div>
 
-        {readout && (
-          <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums">
-            <span style={{ color: legendLabelColor }}>
-              O{' '}
-              <span style={{ color: ohlcValueColor }}>
-                {formatMarketPrice(readout.open, assetClass, symbol)}
-              </span>
-            </span>
-            <span style={{ color: legendLabelColor }}>
-              H{' '}
-              <span style={{ color: ohlcValueColor }}>
-                {formatMarketPrice(readout.high, assetClass, symbol)}
-              </span>
-            </span>
-            <span style={{ color: legendLabelColor }}>
-              L{' '}
-              <span style={{ color: ohlcValueColor }}>
-                {formatMarketPrice(readout.low, assetClass, symbol)}
-              </span>
-            </span>
-            <span style={{ color: legendLabelColor }}>
-              C{' '}
-              <span style={{ color: ohlcValueColor }}>
-                {formatMarketPrice(readout.close, assetClass, symbol)}
-              </span>
-            </span>
-            <span style={{ color: ohlcValueColor }}>
-              {readout.change >= 0 ? '+' : ''}
-              {readout.changePercent.toFixed(2)}%
-            </span>
-            {readout.volume > 0 && (
-              <span style={{ color: legendLabelColor }}>
-                Vol{' '}
-                <span style={{ color: legendPrimaryColor }}>
-                  {formatVolumeCompact(readout.volume)}
-                </span>
-              </span>
-            )}
-            {activeIndicators.includes('orderflow') && (
-              <>
+        {/* Line 2: Volume + Orderflow / B/A / Loading metadata */}
+        {readout &&
+          (readout.volume > 0 ||
+            activeIndicators.includes('orderflow') ||
+            loadingMoreHistory ||
+            (latestTick?.bid !== undefined && latestTick?.ask !== undefined)) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] tabular-nums">
+              {readout.volume > 0 && (
                 <span style={{ color: legendLabelColor }}>
-                  Buy{' '}
-                  <span style={{ color: settings.legendUseCandleColors ? upCol : legendPrimaryColor }}>
-                    {formatOrderflowCompact(readout.buyVol)}
+                  Vol{' '}
+                  <span style={{ color: ohlcValueColor }}>
+                    {formatVolumeCompact(readout.volume)}
                   </span>
                 </span>
-                <span style={{ color: legendLabelColor }}>
-                  Sell{' '}
-                  <span style={{ color: settings.legendUseCandleColors ? downCol : legendPrimaryColor }}>
-                    {formatOrderflowCompact(readout.sellVol)}
+              )}
+              {activeIndicators.includes('orderflow') && (
+                <>
+                  <span style={{ color: legendLabelColor }}>
+                    Buy{' '}
+                    <span
+                      style={{
+                        color: settings.legendUseCandleColors ? upCol : legendPrimaryColor,
+                      }}
+                    >
+                      {formatOrderflowCompact(readout.buyVol)}
+                    </span>
+                  </span>
+                  <span style={{ color: legendLabelColor }}>
+                    Sell{' '}
+                    <span
+                      style={{
+                        color: settings.legendUseCandleColors ? downCol : legendPrimaryColor,
+                      }}
+                    >
+                      {formatOrderflowCompact(readout.sellVol)}
+                    </span>
+                  </span>
+                  <span style={{ color: legendLabelColor }}>
+                    Δ{' '}
+                    <span
+                      style={{
+                        color: settings.legendUseCandleColors
+                          ? readout.delta >= 0
+                            ? upCol
+                            : downCol
+                          : legendPrimaryColor,
+                      }}
+                    >
+                      {readout.delta >= 0 ? '+' : ''}
+                      {formatOrderflowCompact(readout.delta)}
+                    </span>
+                  </span>
+                  <span style={{ color: legendLabelColor }}>
+                    POC{' '}
+                    <span className={isLightTheme ? 'text-amber-600' : 'text-amber-300'}>
+                      {formatMarketPrice(readout.pocPrice, assetClass, symbol)}
+                    </span>
+                  </span>
+                </>
+              )}
+              {latestTick?.bid !== undefined && latestTick?.ask !== undefined && (
+                <span className="hidden md:inline" style={{ color: legendLabelColor }}>
+                  B/A{' '}
+                  <span style={{ color: legendPrimaryColor }}>
+                    {latestTick.bid.toFixed(precision)} / {latestTick.ask.toFixed(precision)}
                   </span>
                 </span>
-                <span style={{ color: legendLabelColor }}>
-                  Δ{' '}
-                  <span
-                    style={{
-                      color: settings.legendUseCandleColors
-                        ? readout.delta >= 0
-                          ? upCol
-                          : downCol
-                        : legendPrimaryColor,
-                    }}
-                  >
-                    {readout.delta >= 0 ? '+' : ''}
-                    {formatOrderflowCompact(readout.delta)}
+              )}
+              {oldestLoadedTime && (
+                <span className="hidden xl:inline" style={{ color: legendLabelColor }}>
+                  Since{' '}
+                  <span style={{ color: legendPrimaryColor }}>
+                    {timeFmts.sinceDate.format(new Date(oldestLoadedTime * 1000))}
                   </span>
                 </span>
-                <span style={{ color: legendLabelColor }}>
-                  POC{' '}
-                  <span className={isLightTheme ? 'text-amber-600' : 'text-amber-300'}>
-                    {formatMarketPrice(readout.pocPrice, assetClass, symbol)}
-                  </span>
+              )}
+              {loadingMoreHistory && (
+                <span className="inline-flex items-center gap-1 text-teal-500">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Loading data...
                 </span>
-              </>
-            )}
-            {settings.showCountdown && !isReplayMode && marketOpen && (
-              <span style={{ color: legendLabelColor }}>
-                Close{' '}
-                <span
-                  className={`font-semibold ${
-                    isLightTheme ? 'text-amber-600' : 'text-amber-300'
-                  }`}
-                >
-                  {countdownText}
-                </span>
-              </span>
-            )}
-            {oldestLoadedTime && (
-              <span className="hidden xl:inline" style={{ color: legendLabelColor }}>
-                Since{' '}
-                <span style={{ color: legendPrimaryColor }}>
-                  {timeFmts.sinceDate.format(new Date(oldestLoadedTime * 1000))}
-                </span>
-              </span>
-            )}
-            {loadingMoreHistory && (
-              <span className="inline-flex items-center gap-1 text-teal-500">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                Loading data...
-              </span>
-            )}
-            {latestTick?.bid !== undefined && latestTick?.ask !== undefined && (
-              <span className="hidden xl:inline" style={{ color: legendLabelColor }}>
-                B/A{' '}
-                <span style={{ color: legendPrimaryColor }}>
-                  {latestTick.bid.toFixed(precision)} / {latestTick.ask.toFixed(precision)}
-                </span>
-              </span>
-            )}
-          </div>
-        )}
+              )}
+            </div>
+          )}
       </div>
 
       {/* Active Drawing Tool Hint */}
@@ -3050,12 +3245,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 : `${draftPoints.length} points · Double-click or Enter to finish`
               : activeTool === 'brush'
               ? 'Drag to draw · Esc for Cursor'
+              : activeTool === 'rotated_rect'
+              ? draftPoints.length === 2
+                ? 'Click width C to finish rotated rectangle · Esc to cancel'
+                : draftPoints.length === 1
+                ? 'Release or click point B for baseline · Esc to cancel'
+                : 'Drag or click baseline A → B · Esc for Cursor'
               : draftPoints.length === 1
               ? 'Release or click point B to finish · Esc to cancel'
               : activeTool === 'hline' || activeTool === 'vline' || activeTool === 'text'
               ? 'Click chart to place · Esc for Cursor'
               : activeTool === 'long' || activeTool === 'short'
               ? 'Click chart to place position · Esc for Cursor'
+              : activeTool === 'circle'
+              ? 'Click center & drag radius · Esc for Cursor'
               : activeTool === 'hsegment'
               ? 'Drag or click A → B for horizontal segment · Esc for Cursor'
               : activeTool === 'measure'
@@ -3461,6 +3664,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         className="relative h-full min-h-[420px] w-full flex-1"
         onPointerDownCapture={handleViewportPointerDownCapture}
         onPointerMoveCapture={handleViewportPointerMoveCapture}
+        onPointerUpCapture={handleViewportPointerUpCapture}
         onPointerUp={handleViewportPointerUp}
         onPointerLeave={() => {
           if (hoveredDrawingIdRef.current !== null) {
@@ -3540,7 +3744,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               }
             }}
             onPointerLeave={() => {
+              hoverPxRef.current = null;
               if (!isBrushingRef.current) setHoverPoint(null);
+              requestAnimationFrame(() => renderOverlayRef.current());
             }}
             onContextMenu={(e) => {
               e.preventDefault();
