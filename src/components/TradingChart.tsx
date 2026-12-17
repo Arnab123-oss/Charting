@@ -26,6 +26,7 @@ import {
   ChevronsRight,
   Copy,
   Edit3,
+  Eraser,
   Info,
   Loader2,
   Maximize2,
@@ -117,6 +118,7 @@ interface TradingChartProps {
   onRemovePriceLevel?: (id: string) => void;
   onClearPriceLevels?: () => void;
   onDeleteDrawingById?: (drawingId: string) => void;
+  onClearDrawings?: () => void;
   onOpenSettings?: () => void;
   onRefresh?: () => void;
   onRequestSilentRefresh?: () => void;
@@ -343,6 +345,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   onRemovePriceLevel,
   onClearPriceLevels,
   onDeleteDrawingById,
+  onClearDrawings,
   onOpenSettings,
   onRefresh,
   onRequestSilentRefresh,
@@ -2507,7 +2510,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
 
       const menuW = Math.min(244, Math.max(180, wrapRect.width - 16));
-      const menuH = Math.min(310, Math.max(200, wrapRect.height - 16));
+      const menuH = Math.min(350, Math.max(200, wrapRect.height - 16));
       const relX = clientX - wrapRect.left;
       const relY = clientY - wrapRect.top;
       const x = Math.max(8, Math.min(relX, Math.max(8, wrapRect.width - menuW - 8)));
@@ -3963,7 +3966,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           aria-label="Chart Context Menu"
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
           onContextMenu={(e) => e.preventDefault()}
-          className={`absolute z-40 w-60 rounded-lg border p-1.5 shadow-2xl backdrop-blur-sm ${
+          className={`absolute z-40 max-h-[calc(100%-16px)] w-60 overflow-y-auto rounded-lg border p-1.5 shadow-2xl backdrop-blur-sm ${
             isLightTheme
               ? 'border-slate-200 bg-white/98 text-slate-800'
               : 'border-[#2A2E39] bg-[#131722]/98 text-slate-100'
@@ -4026,12 +4029,34 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                     <Trash2 className="h-3.5 w-3.5 shrink-0" />
                     <span className="truncate">Delete {label}</span>
                   </button>
-                  <div
-                    className={`my-1 h-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`}
-                  />
+                  {!(drawings.length > 0 && onClearDrawings) && (
+                    <div
+                      className={`my-1 h-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`}
+                    />
+                  )}
                 </>
               );
             })()}
+
+          {drawings.length > 0 && onClearDrawings && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onClearDrawings();
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-red-500 transition-colors hover:bg-red-500/12"
+              >
+                <Eraser className="h-3.5 w-3.5 shrink-0" />
+                <span>Delete All Drawings ({drawings.length})</span>
+              </button>
+              <div
+                className={`my-1 h-px ${isLightTheme ? 'bg-slate-200' : 'bg-[#2A2E39]'}`}
+              />
+            </>
+          )}
 
           {contextMenu.cursorPrice !== null && (
             <button

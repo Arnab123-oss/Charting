@@ -2340,6 +2340,7 @@ export default function App() {
                   onRemovePriceLevel={handleRemovePriceLevel}
                   onClearPriceLevels={handleClearPriceLevels}
                   onDeleteDrawingById={handleDeleteDrawingById}
+                  onClearDrawings={handleClearDrawings}
                   onOpenSettings={() => setSettingsOpen(true)}
                   onRefresh={() => {
                     fetchActiveChart(false);
